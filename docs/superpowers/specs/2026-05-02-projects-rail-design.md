@@ -30,7 +30,7 @@ A **Project** is a user-pinned, named container for tabs (and, transitively, the
 
 - Identified by an absolute filesystem path (its **primary directory**).
 - Has user-editable **name**, **color**, and **glyph** (letter or emoji).
-- Tabs belong to exactly one project at a time. The default project is the implicit **Inbox** (no row, represented by `tabs.project_pin_id IS NULL`).
+- Tabs belong to exactly one project at a time. The default project is the implicit **Inbox** (represented by `tabs.project_path IS NULL`).
 - Active project is **per-window**: each Warp window has its own active project. Multiple windows can show different projects; the same project may also be active in multiple windows, in which case each window owns its own (separate) set of tabs labelled with that project.
 
 ## UI Components
@@ -48,7 +48,7 @@ A 42 px column hugging the left edge of the window, *outside* the existing left 
 
 ### 2. Left Panel Header (modified)
 
-The vertical-tabs panel header gains a small project name + color dot indicating which project's tabs are listed below. The tab list itself filters by the active project (tabs whose `project_pin_id` matches the window's `active_project_pin_id`).
+The vertical-tabs panel header gains a small project name + color dot indicating which project's tabs are listed below. The tab list itself filters by the active project (tabs whose `project_path` matches the window's `active_project_path`).
 
 ### 3. Cwd-Change Toast (new, uses existing `ToastStack` / `DismissibleToast`)
 
@@ -56,14 +56,14 @@ When a pane's cwd changes to a path inside a different pinned project's primary 
 
 - Push a `DismissibleToast::default(...)` via `ToastStack::add_ephemeral_toast(toast, window_id, ctx)`.
 - Body text: *"This tab moved to `/repos/client-x` — move to project **client-x**?"*
-- `ActionButton`: **Move** → dispatches `WorkspaceAction::MoveTabToProject { tab_id, pin_id }`.
+- `ActionButton`: **Move** → dispatches `WorkspaceAction::MoveTabToProject { tab_id, project_path }`.
 - `ToastLink`: **Don't suggest for this tab** → dispatches `WorkspaceAction::SuppressMoveSuggestion { tab_id }`.
 - Default dismiss button (existing toast affordance).
-- Debounced: at most one suggestion per `(tab_id, target_pin_id)` pair per session.
+- Debounced: at most one suggestion per `(tab_id, target_project_path)` pair per session.
 
 ### 4. Top Tab Bar (modified behavior, no UI change)
 
-When a project is active, the top tab bar shows only tabs whose `project_pin_id` equals the window's `active_project_pin_id`. The active tab pointer (`windows.active_tab_index`) is repointed on switch to the project's last-focused tab.
+When a project is active, the top tab bar shows only tabs whose `project_path` equals the window's `active_project_path`. The active tab pointer (`windows.active_tab_index`) is repointed on switch to the project's last-focused tab.
 
 ### 5. What does *not* change when switching projects
 
@@ -73,55 +73,59 @@ When a project is active, the top tab bar shows only tabs whose `project_pin_id`
 
 ## Data Model
 
-The existing `projects` table is left untouched. It already serves as a passive *history* of folders the user has opened (used by the Welcome view's "Open existing project," the recent-projects search palette, and AI project-rules / codebase-indexing flows). The rail feature is curated and orthogonal to that history, so it gets its own table.
-
-Add a new `project_pins` table:
+Extend the existing `projects` table with rail metadata. The table currently stores a passive *history* of folders the user has opened (driven by `ProjectManagementModel` in `app/src/projects.rs`; consumed by the Welcome view, the recent-projects search palette, and AI project-rules / codebase-indexing flows). A pinned rail entry is a strict superset of a history entry: pinning a path that has no history row creates one (with `added_ts = last_opened_ts = now`); pinning a path that's already in history adds rail metadata to the existing row.
 
 ```sql
-CREATE TABLE project_pins (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    path          TEXT    NOT NULL UNIQUE,         -- absolute primary directory
-    name          TEXT    NOT NULL,                -- rail label
-    color         TEXT    NOT NULL,                -- ProjectColor enum, serialized
-    glyph         TEXT    NOT NULL,                -- single grapheme cluster (letter or emoji)
-    rail_position INTEGER NOT NULL                  -- ordering; unique per row
-);
-CREATE UNIQUE INDEX project_pins_rail_position_idx ON project_pins (rail_position);
+ALTER TABLE projects ADD COLUMN name          TEXT;     -- NULL = unpinned (history-only)
+ALTER TABLE projects ADD COLUMN color         TEXT;     -- ProjectColor enum, serialized
+ALTER TABLE projects ADD COLUMN glyph         TEXT;     -- single grapheme cluster (letter or emoji)
+ALTER TABLE projects ADD COLUMN rail_position INTEGER;  -- ordering; non-NULL ⇔ pinned
+CREATE UNIQUE INDEX projects_rail_position_idx ON projects (rail_position) WHERE rail_position IS NOT NULL;
 ```
 
-Pin and history are independent: pinning a path *does not* require a row in `projects`, and unpinning does not affect `projects`. They may coexist for the same path or not.
+**Pinned ⇔ `rail_position IS NOT NULL`.** When a row is pinned, the four new columns are all non-NULL. When unpinned, all four are NULL but the row stays for history. Existing rows (from before the migration) start with all four NULL and continue to function as history-only entries.
 
-Add per-tab project membership:
+Add per-tab project membership and per-window active project:
 
 ```sql
-ALTER TABLE tabs ADD COLUMN project_pin_id INTEGER;   -- NULL = Inbox; FK-by-value to project_pins.id
+ALTER TABLE tabs    ADD COLUMN project_path        TEXT;  -- NULL = Inbox; references projects.path
+ALTER TABLE windows ADD COLUMN active_project_path TEXT;  -- NULL = Inbox; references projects.path
 ```
 
-Add per-window active project:
+Tabs and windows reference `projects.path` directly (the existing PK). SQLite FK constraints aren't used by this codebase, so referential integrity is enforced at the application layer.
 
-```sql
-ALTER TABLE windows ADD COLUMN active_project_pin_id INTEGER; -- NULL = Inbox
-```
+These ship as separate dated migration directories under `crates/persistence/migrations/`, following the existing convention (one directory per migration, `up.sql`, `down.sql`).
 
-These ship as separate dated migration directories under `crates/persistence/migrations/`, following the existing convention (one directory per migration, `up.sql`, `down.sql`). SQLite does not enforce FK constraints by default in this codebase, so referential integrity is enforced at the application layer (when a pin is deleted, tabs and windows pointing to it are nulled out — see Unpinning below).
+### Avoiding clobbering: split the persistence writer
+
+The existing `save_project` in `app/src/persistence/sqlite.rs:1488` uses `.do_update().set(&project)` — i.e., it writes every column of `Project` on conflict. With the new columns, that would clobber rail metadata when called from the history path (e.g., the Welcome view re-opens a folder). To prevent this, split the writer:
+
+- `save_project_history(conn, path, added_ts, last_opened_ts)` — used by `ProjectManagementModel`. UPSERT on `path`; on conflict, updates only `added_ts` and `last_opened_ts`.
+- `save_project_rail(conn, path, name, color, glyph, rail_position)` — used by `RailProjectsModel`. UPSERT on `path`; on conflict, updates only the four rail columns. If no row exists for `path`, also inserts `added_ts = last_opened_ts = now`.
+- `clear_project_rail(conn, path)` — used on unpin. UPDATE: sets the four rail columns to NULL on the existing row; never deletes.
+
+Each writer touches a disjoint column subset, so the two models cannot race-clobber each other regardless of in-memory load order. The `Project` Diesel struct gains optional rail fields (`Option<String>`, `Option<i32>`) so reads return them naturally.
+
+`delete_project` and `ModelEvent::DeleteProject` (currently dead code with no emitters) are left in place untouched. We do not introduce any new caller for them in v1.
 
 ### In-memory model
 
 A new singleton `RailProjectsModel` (sibling of `ProjectManagementModel`):
 
-- Loads `project_pins` rows on startup, keyed by `id`.
+- On startup, loads only rows where `rail_position IS NOT NULL`, keyed by `path`.
 - Exposes `pinned_projects() -> Vec<RailProject>` ordered by `rail_position`.
-- Exposes mutation APIs: `pin`, `unpin`, `rename`, `recolor`, `reglyph`, `reorder`, `set_primary_dir`. Each persists via a new `ModelEvent::UpsertProjectPin { pin }` / `ModelEvent::DeleteProjectPin { id }` and emits a `RailProjectEvent`.
-- Optionally subscribes to `ProjectManagementModel` events so the rail can offer a "Pin to rail" affordance from recent-projects entries (cheap; no functional dependency).
+- Exposes mutation APIs: `pin`, `unpin`, `rename`, `recolor`, `reglyph`, `reorder`. Each persists via the column-scoped writers (`ModelEvent::SaveProjectRail { path, name, color, glyph, rail_position }` / `ModelEvent::ClearProjectRail { path }`) and emits a `RailProjectEvent` for view subscribers.
+- Pinning a path the user has never opened just creates a fresh history+rail row in one shot via `save_project_rail` (which fills in `added_ts = last_opened_ts = now` when no row exists).
+- May subscribe to `ProjectManagementModel` events to offer a "Pin to rail" affordance from recent-projects entries.
 
-`ProjectManagementModel` is untouched; the two models coexist independently.
+`ProjectManagementModel` is left mostly unchanged: its existing in-memory `HashMap<PathBuf, Project>` continues to work, but it now switches to calling `save_project_history` (the new column-scoped writer) instead of `save_project`. Loading still reads every row; it just ignores the rail columns. The two models coexist on the same rows but write disjoint column sets.
 
 ### Per-project last-active tab
 
 To restore the right tab when switching projects, the workspace keeps a per-window-per-project last-active map:
 
 ```rust
-HashMap<(WindowId, Option<ProjectPinId>), TabId>
+HashMap<(WindowId, Option<ProjectPath>), TabId>
 ```
 
 In-memory only. On startup, seeded only for the *currently active* project of each window (since persistence stores one active tab per window, not per project). Other (window, project) pairs fall back to "first tab in project, by `tabs.id`" until a tab in that project is focused once and the entry is populated.
@@ -130,22 +134,22 @@ In-memory only. On startup, seeded only for the *currently active* project of ea
 
 New `WorkspaceAction` variants:
 
-- `SwitchActiveProject { pin_id: Option<ProjectPinId> }` — `None` = Inbox.
+- `SwitchActiveProject { project_path: Option<String> }` — `None` = Inbox.
 - `PinProject { path: String, name: String, color: ProjectColor, glyph: ProjectGlyph }`
-- `UnpinProject { pin_id: ProjectPinId }`
-- `RenameProject { pin_id: ProjectPinId, new_name: String }`
-- `RecolorProject { pin_id: ProjectPinId, color: ProjectColor }`
-- `SetProjectGlyph { pin_id: ProjectPinId, glyph: ProjectGlyph }`
-- `ReorderProject { pin_id: ProjectPinId, new_position: i32 }`
-- `MoveTabToProject { tab_id: TabId, pin_id: Option<ProjectPinId> }`
+- `UnpinProject { path: String }`
+- `RenameProject { path: String, new_name: String }`
+- `RecolorProject { path: String, color: ProjectColor }`
+- `SetProjectGlyph { path: String, glyph: ProjectGlyph }`
+- `ReorderProject { path: String, new_position: i32 }`
+- `MoveTabToProject { tab_id: TabId, project_path: Option<String> }`
 - `SuppressMoveSuggestion { tab_id: TabId }`
 
 ### Switch flow
 
 1. User clicks a rail icon (or hits the `Cmd+Ctrl+N` chord registered for that rail position).
-2. `WorkspaceAction::SwitchActiveProject { pin_id }` dispatched.
-3. Workspace persists `windows.active_project_pin_id = pin_id`.
-4. Top tab bar re-renders, filtering to tabs where `tab.project_pin_id == pin_id`.
+2. `WorkspaceAction::SwitchActiveProject { project_path }` dispatched.
+3. Workspace persists `windows.active_project_path = project_path`.
+4. Top tab bar re-renders, filtering to tabs where `tab.project_path == project_path`.
 5. Workspace activates the project's last-focused tab (via the in-memory map; falls back to first tab in the project; falls back to creating an empty welcome state).
 6. Vertical tabs follow the active tab's panes via existing wiring.
 7. Background processes in the previously-active project's tabs continue running untouched.
@@ -158,14 +162,14 @@ New `WorkspaceAction` variants:
 
 ### Unpinning a project
 
-"Unpin" is the only rail-level remove action in v1. There is **no separate "delete project" affordance**, because the path-based `projects` history is shared infrastructure used by other features (Welcome view, recent-projects palette, AI flows). Removing rows there is out of scope.
+"Unpin" is the only rail-level remove action in v1. There is **no separate "delete project" affordance**, because the `projects` table is shared infrastructure used by other features (Welcome view, recent-projects palette, AI flows). Removing rows there is out of scope and not needed.
 
 When the user unpins a project from the rail:
 
-- Delete the row from `project_pins` (cascading at the application layer: any `tabs.project_pin_id` and `windows.active_project_pin_id` referencing this id are set to NULL).
-- The corresponding `projects` row (the path-history entry, if one exists) is **not** touched. The folder still appears in the recent-projects palette and continues to be usable elsewhere.
-- Affected tabs become Inbox tabs immediately. (Re-pinning the same path later does *not* restore prior membership; tabs would have to be moved back manually. This is a deliberate v1 simplification — the alternative requires a "tombstone" mechanism that's complexity we don't need yet.)
-- A confirmation prompt appears before unpinning if the project has any tabs in any window: *"Unpin **client-x**? N tab(s) will move to Inbox."*
+- Set `name = color = glyph = rail_position = NULL` on the `projects` row via `clear_project_rail(path)`. The history columns (`added_ts`, `last_opened_ts`) are preserved.
+- Tabs keep their `project_path`. They become invisible in any rail (no rail entry exists for that path in `RailProjectsModel`'s view), effectively appearing as Inbox tabs in the UI. Re-pinning the same path later restores prior membership: every tab whose `project_path` equals that path naturally re-aggregates under the rail entry.
+- The folder remains in the recent-projects palette and Welcome view.
+- A confirmation prompt appears before unpinning if the project has any tabs in any window: *"Unpin **client-x**? N tab(s) will move to Inbox (re-pinning will restore them)."*
 
 ### Edge cases
 
@@ -193,8 +197,8 @@ A new `RailTelemetryEvent` enum (mirroring `VerticalTabsTelemetryEvent` shape, d
 - `project_renamed`
 - `project_recolored`
 - `project_reordered`
-- `project_switched { from: Option<ProjectPinId>, to: Option<ProjectPinId>, source: Click | Keystroke | Suggestion }`
-- `move_suggestion_shown { tab_id, target_pin_id }`
+- `project_switched { from: Option<String>, to: Option<String>, source: Click | Keystroke | Suggestion }`
+- `move_suggestion_shown { tab_id, target_project_path }`
 - `move_suggestion_accepted`
 - `move_suggestion_dismissed`
 - `tab_assigned_to_project { source: Manual | NewTabAutoMatch | RailNewTab }`
@@ -202,14 +206,14 @@ A new `RailTelemetryEvent` enum (mirroring `VerticalTabsTelemetryEvent` shape, d
 ## Error Handling
 
 - Pin/unpin/reorder DB write failures: log via existing logger, revert in-memory state, surface a `DismissibleToast::error` to the workspace. Same pattern as `ProjectManagementModel::save_project` today (model-event channel; on send error, log and continue).
-- Migration on existing installs: the new `project_pins` table starts empty; new columns on `tabs` and `windows` are nullable, default NULL. Existing tabs become Inbox tabs (`project_pin_id IS NULL`). No data loss; no user-visible change until the user pins their first project.
+- Migration on existing installs: the four new columns on `projects` and the two new columns on `tabs`/`windows` are all nullable, default NULL. Existing rows in `projects` become history-only (no rail metadata); existing tabs become Inbox tabs (`project_path IS NULL`). No data loss; no user-visible change until the user pins their first project.
 
 ## Testing
 
 - **Unit tests** for `RailProjectsModel`: pin/unpin lifecycle, `rail_position` ordering, longest-prefix path matcher.
 - **Workspace view tests** (existing `app/src/workspace/view_test.rs` patterns) for `SwitchActiveProject`: tab visibility filter, last-active-tab restoration on switch, persistence round-trip.
 - **Vertical-tabs tests** (`app/src/workspace/view/vertical_tabs_tests.rs`) extended with the project filter predicate.
-- **Persistence tests**: existing diesel migration test harness; verify the migrations are idempotent, that the existing `projects` table is untouched, and that unpinning a project nulls out referencing `tabs.project_pin_id` and `windows.active_project_pin_id`.
+- **Persistence tests**: existing diesel migration test harness; verify the migrations are idempotent, that history reads/writes via `ProjectManagementModel` continue to work as before, that pinning preserves history columns, that unpinning preserves history columns and only nulls the rail columns, and that `save_project_history` and `save_project_rail` cannot clobber each other's columns.
 - **Integration test** in `crates/integration` (per `warp-integration-test` skill conventions): pin two projects, open tabs in each, switch via rail click, assert top tab bar and vertical tabs reflect only the active project; trigger `cd` and assert the toast appears, click Move, assert the tab moves.
 
 ## Component / Module Layout
@@ -224,11 +228,13 @@ New code lands in:
 
 Modified code:
 
-- `crates/persistence/migrations/<date>_create_project_pins/`
-- `crates/persistence/migrations/<date>_add_project_pin_id_to_tabs/`
-- `crates/persistence/migrations/<date>_add_active_project_pin_id_to_windows/`
+- `crates/persistence/migrations/<date>_add_rail_columns_to_projects/`
+- `crates/persistence/migrations/<date>_add_project_path_to_tabs/`
+- `crates/persistence/migrations/<date>_add_active_project_path_to_windows/`
 - `crates/persistence/src/schema.rs` — regenerated.
-- `crates/persistence/src/model.rs` — add `ProjectPin` and `NewProjectPin` structs.
+- `crates/persistence/src/model.rs` — extend `Project` struct with optional `name`, `color`, `glyph`, `rail_position` fields.
+- `app/src/persistence/sqlite.rs` — split `save_project` into `save_project_history` and `save_project_rail`; add `clear_project_rail`. Add new `ModelEvent` variants `SaveProjectHistory`, `SaveProjectRail`, `ClearProjectRail`. Leave existing `save_project` / `delete_project` / their `ModelEvent`s in place untouched.
+- `app/src/projects.rs` — `ProjectManagementModel` switches its writer to emit `ModelEvent::SaveProjectHistory` (column-scoped) instead of `UpsertProject`.
 - `app/src/workspace/action.rs` — new `WorkspaceAction` variants.
 - `app/src/workspace/mod.rs` — register new `EditableBinding`s.
 - `app/src/workspace/view.rs` — handle new actions; integrate rail view.
