@@ -272,6 +272,48 @@ pub enum WorkspaceAction {
     OpenCodeReviewPanel(PaneViewLocator),
     /// Toggles the vertical tabs panel. This happens as an explicit action from the user.
     ToggleVerticalTabsPanel,
+    // Project rail actions.
+    //
+    // Color and glyph payloads use raw `String` (rather than newtype wrappers) to match the
+    // existing pattern of sibling actions like `SetActiveTabName(String)`. There is no
+    // pre-existing `ProjectColor` / `ProjectGlyph` type to reuse, and `SelectedTabColor` is
+    // tab-specific. `tab_id` uses `i32` because the canonical persisted tab identifier in
+    // `crates/persistence/src/model.rs` is `pub tab_id: i32` — there is no `TabId` newtype.
+    SwitchActiveProject {
+        project_path: Option<String>,
+    },
+    PinProject {
+        path: String,
+        name: String,
+        color: String,
+        glyph: String,
+    },
+    UnpinProject {
+        path: String,
+    },
+    RenameProject {
+        path: String,
+        new_name: String,
+    },
+    RecolorProject {
+        path: String,
+        color: String,
+    },
+    SetProjectGlyph {
+        path: String,
+        glyph: String,
+    },
+    ReorderProject {
+        path: String,
+        new_position: i32,
+    },
+    MoveTabToProject {
+        tab_id: i32,
+        project_path: Option<String>,
+    },
+    SuppressMoveSuggestion {
+        tab_id: i32,
+    },
     ToggleVerticalTabsSettingsPopup,
     SetVerticalTabsDisplayGranularity(VerticalTabsDisplayGranularity),
     SetVerticalTabsTabItemMode(VerticalTabsTabItemMode),
@@ -758,7 +800,16 @@ impl WorkspaceAction {
             | SummarizeAIConversation { .. }
             | OpenRepository { .. }
             | SelectTabConfig(_)
-            | ToggleVerticalTabsPanel => true, // actions that actually change a state of the state of user's
+            | ToggleVerticalTabsPanel
+            | SwitchActiveProject { .. }
+            | PinProject { .. }
+            | UnpinProject { .. }
+            | RenameProject { .. }
+            | RecolorProject { .. }
+            | SetProjectGlyph { .. }
+            | ReorderProject { .. }
+            | MoveTabToProject { .. }
+            | SuppressMoveSuggestion { .. } => true, // actions that actually change a state of the state of user's
             // workspace would most likely require a save, so that if the app gets
             // restarted, the user can continue working
             AutoupdateFailureLink
