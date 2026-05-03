@@ -569,7 +569,7 @@ fn render_plus_button(appearance: &Appearance, theme: &WarpTheme) -> Box<dyn Ele
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(RAIL_ITEM_RADIUS)))
             .finish()
     })
-    .on_click(|ctx, _, _| {
+    .on_mouse_down(|ctx, _, _| {
         ctx.dispatch_typed_action(WorkspaceAction::OpenPinProjectDialog { existing: None });
     })
     .with_cursor(Cursor::PointingHand)
