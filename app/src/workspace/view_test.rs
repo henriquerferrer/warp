@@ -3271,3 +3271,340 @@ fn rail_pin_switch_cwd_toast_and_move_flow() {
         });
     });
 }
+
+/// `HandlePaneCwdChange` should not push a toast when the new cwd resolves to
+/// the same project the tab is already tagged with: the early `if target ==
+/// current { return; }` short-circuit in `handle_pane_cwd_change`.
+#[test]
+fn rail_no_toast_when_cwd_matches_active_project() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+
+        let ephemeral_toast_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        {
+            let ephemeral_toast_count = ephemeral_toast_count.clone();
+            app.update(|ctx| {
+                let handle = WorkspaceToastStack::handle(ctx);
+                ctx.subscribe_to_model(&handle, move |_, event, _| {
+                    if let WorkspaceToastStackEvent::AddEphemeralToast { .. } = event {
+                        *ephemeral_toast_count.borrow_mut() += 1;
+                    }
+                });
+            });
+        }
+
+        // Pin /repos/a, switch to it, add a tab tagged with /repos/a.
+        workspace.update(&mut app, |_, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin(
+                    "/repos/a".to_string(),
+                    "a".to_string(),
+                    "red".to_string(),
+                    "A".to_string(),
+                    ctx,
+                );
+            });
+        });
+
+        let visible_tab_id = workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/a".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+            workspace.visible_tabs()[0].1.pane_group.id()
+        });
+
+        let baseline_toast_count = *ephemeral_toast_count.borrow();
+        // cwd lands inside the tab's existing project: no toast.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::HandlePaneCwdChange {
+                    pane_id: visible_tab_id,
+                    new_cwd: "/repos/a/sub/file.rs".to_string(),
+                },
+                ctx,
+            );
+        });
+
+        assert_eq!(
+            *ephemeral_toast_count.borrow(),
+            baseline_toast_count,
+            "cwd inside the tab's current project must not emit a toast",
+        );
+    });
+}
+
+/// `HandlePaneCwdChange` should not push a toast when the new cwd is outside
+/// every pinned project: `match_pinned_project_for_path` returns `None` and
+/// the `let Some(target_path) = target else { return; }` early-returns.
+#[test]
+fn rail_no_toast_when_no_pinned_project_matches() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+
+        let ephemeral_toast_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        {
+            let ephemeral_toast_count = ephemeral_toast_count.clone();
+            app.update(|ctx| {
+                let handle = WorkspaceToastStack::handle(ctx);
+                ctx.subscribe_to_model(&handle, move |_, event, _| {
+                    if let WorkspaceToastStackEvent::AddEphemeralToast { .. } = event {
+                        *ephemeral_toast_count.borrow_mut() += 1;
+                    }
+                });
+            });
+        }
+
+        workspace.update(&mut app, |_, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin(
+                    "/repos/a".to_string(),
+                    "a".to_string(),
+                    "red".to_string(),
+                    "A".to_string(),
+                    ctx,
+                );
+            });
+        });
+
+        let visible_tab_id = workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/a".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+            workspace.visible_tabs()[0].1.pane_group.id()
+        });
+
+        let baseline_toast_count = *ephemeral_toast_count.borrow();
+        // cwd is outside every pinned project: no match, no toast.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::HandlePaneCwdChange {
+                    pane_id: visible_tab_id,
+                    new_cwd: "/elsewhere/foo.rs".to_string(),
+                },
+                ctx,
+            );
+        });
+
+        assert_eq!(
+            *ephemeral_toast_count.borrow(),
+            baseline_toast_count,
+            "cwd outside every pinned project must not emit a toast",
+        );
+    });
+}
+
+/// `SuppressMoveSuggestion` inserts a `(tab_id, "")` broad-suppress entry,
+/// which the `suppressed_for_any` check at the top of
+/// `handle_pane_cwd_change` honors for any future target on that tab.
+#[test]
+fn rail_suppress_move_suggestion_blocks_future_toasts() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+
+        let ephemeral_toast_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        {
+            let ephemeral_toast_count = ephemeral_toast_count.clone();
+            app.update(|ctx| {
+                let handle = WorkspaceToastStack::handle(ctx);
+                ctx.subscribe_to_model(&handle, move |_, event, _| {
+                    if let WorkspaceToastStackEvent::AddEphemeralToast { .. } = event {
+                        *ephemeral_toast_count.borrow_mut() += 1;
+                    }
+                });
+            });
+        }
+
+        workspace.update(&mut app, |_, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin(
+                    "/repos/a".to_string(),
+                    "a".to_string(),
+                    "red".to_string(),
+                    "A".to_string(),
+                    ctx,
+                );
+                m.pin(
+                    "/repos/b".to_string(),
+                    "b".to_string(),
+                    "blue".to_string(),
+                    "B".to_string(),
+                    ctx,
+                );
+            });
+        });
+
+        let visible_tab_id = workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/a".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+            workspace.visible_tabs()[0].1.pane_group.id()
+        });
+
+        let baseline_toast_count = *ephemeral_toast_count.borrow();
+
+        // First cwd change into /repos/b -> one toast.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::HandlePaneCwdChange {
+                    pane_id: visible_tab_id,
+                    new_cwd: "/repos/b/file.rs".to_string(),
+                },
+                ctx,
+            );
+        });
+        assert_eq!(
+            *ephemeral_toast_count.borrow(),
+            baseline_toast_count + 1,
+            "first cwd change into a different pinned project should emit one toast",
+        );
+
+        // Broad-suppress for this tab.
+        let tab_id_payload = visible_tab_id.as_usize() as i32;
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::SuppressMoveSuggestion {
+                    tab_id: tab_id_payload,
+                },
+                ctx,
+            );
+        });
+
+        // Second cwd change into another path under /repos/b -> still one toast,
+        // because the broad-suppress entry blocks all future targets for this tab.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::HandlePaneCwdChange {
+                    pane_id: visible_tab_id,
+                    new_cwd: "/repos/b/another.rs".to_string(),
+                },
+                ctx,
+            );
+        });
+        assert_eq!(
+            *ephemeral_toast_count.borrow(),
+            baseline_toast_count + 1,
+            "after SuppressMoveSuggestion, no further toasts should be emitted for this tab",
+        );
+    });
+}
+
+/// `push_move_to_project_toast` records `(tab_id, target_path)` into
+/// `move_suggestion_suppressions` *as soon as the toast is shown*, so a
+/// repeat cwd change that resolves to the same target is debounced
+/// automatically without any user action.
+#[test]
+fn rail_toast_debounce_per_target() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+
+        let ephemeral_toast_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        {
+            let ephemeral_toast_count = ephemeral_toast_count.clone();
+            app.update(|ctx| {
+                let handle = WorkspaceToastStack::handle(ctx);
+                ctx.subscribe_to_model(&handle, move |_, event, _| {
+                    if let WorkspaceToastStackEvent::AddEphemeralToast { .. } = event {
+                        *ephemeral_toast_count.borrow_mut() += 1;
+                    }
+                });
+            });
+        }
+
+        workspace.update(&mut app, |_, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin(
+                    "/repos/a".to_string(),
+                    "a".to_string(),
+                    "red".to_string(),
+                    "A".to_string(),
+                    ctx,
+                );
+                m.pin(
+                    "/repos/b".to_string(),
+                    "b".to_string(),
+                    "blue".to_string(),
+                    "B".to_string(),
+                    ctx,
+                );
+            });
+        });
+
+        let visible_tab_id = workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/a".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+            workspace.visible_tabs()[0].1.pane_group.id()
+        });
+
+        let baseline_toast_count = *ephemeral_toast_count.borrow();
+
+        // First cwd change into /repos/b -> one toast.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::HandlePaneCwdChange {
+                    pane_id: visible_tab_id,
+                    new_cwd: "/repos/b/x".to_string(),
+                },
+                ctx,
+            );
+        });
+        assert_eq!(
+            *ephemeral_toast_count.borrow(),
+            baseline_toast_count + 1,
+            "first cwd change into /repos/b should emit one toast",
+        );
+
+        // Second cwd change to a different path that still resolves to /repos/b
+        // -> still one toast, because (tab, /repos/b) is already recorded.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::HandlePaneCwdChange {
+                    pane_id: visible_tab_id,
+                    new_cwd: "/repos/b/y".to_string(),
+                },
+                ctx,
+            );
+        });
+        assert_eq!(
+            *ephemeral_toast_count.borrow(),
+            baseline_toast_count + 1,
+            "subsequent cwd change resolving to the same target should be debounced",
+        );
+    });
+}
