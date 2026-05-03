@@ -144,6 +144,11 @@ pub struct TabData {
     pub indicator_hover_state: MouseStateHandle,
     // Used by a later drag-tab branch to distinguish tabs that have moved into detached windows.
     pub detached: bool,
+    /// Path of the project this tab belongs to, used by the projects rail to
+    /// filter the top tab bar. `None` means the tab is not tagged to any
+    /// project (i.e. global "Inbox" view). Persisted via the `TabSnapshot`
+    /// pipeline.
+    project_path: Option<String>,
 }
 
 const TAB_COLOR_ICON_PATH: &str = "bundled/svg/ellipse.svg";
@@ -161,12 +166,25 @@ impl TabData {
             selected_color: SelectedTabColor::Unset,
             indicator_hover_state: Default::default(),
             detached: false,
+            project_path: None,
         }
     }
 
     /// The resolved tab color: manual selection takes priority over directory default.
     pub fn color(&self) -> Option<AnsiColorIdentifier> {
         self.selected_color.resolve(self.default_directory_color)
+    }
+
+    /// The path of the project this tab is tagged to, or `None` for tabs that
+    /// don't belong to a pinned project (the rail's global "Inbox" filter).
+    pub fn project_path(&self) -> Option<&str> {
+        self.project_path.as_deref()
+    }
+
+    /// Updates the project this tab is tagged to. Pass `None` to clear the
+    /// tag (move the tab back to "Inbox").
+    pub fn set_project_path(&mut self, path: Option<String>) {
+        self.project_path = path;
     }
 
     /// Returns the menu items for the context menu on right mouse click.

@@ -936,6 +936,7 @@ fn save_app_state(conn: &mut SqliteConnection, app_state: &AppState) -> Result<(
                         SelectedTabColor::Unset => None,
                         _ => serde_yaml::to_string(&tab.selected_color).ok(),
                     },
+                    project_path: tab.project_path.clone(),
                 })
                 .collect();
 
@@ -2822,6 +2823,7 @@ fn read_sqlite_data(
                             .unwrap_or_default(),
                         left_panel,
                         right_panel,
+                        project_path: tab.project_path,
                     })
                 })
                 .collect();

@@ -3650,6 +3650,7 @@ impl Workspace {
                         self.tabs[tab_index].default_directory_color =
                             saved_tab.default_directory_color;
                         self.tabs[tab_index].selected_color = saved_tab.selected_color;
+                        self.tabs[tab_index].set_project_path(saved_tab.project_path.clone());
 
                         let pane_group = self.tabs[tab_index].pane_group.clone();
 
@@ -4018,7 +4019,9 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
-        self.tabs.push(TabData::new(new_pane_group));
+        let mut new_tab = TabData::new(new_pane_group);
+        new_tab.set_project_path(self.active_project_path.clone());
+        self.tabs.push(new_tab);
         self.activate_tab_internal(self.tab_count() - 1, ctx);
     }
 
@@ -4113,7 +4116,9 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
-        self.tabs.push(TabData::new(new_pane_group.clone()));
+        let mut new_tab = TabData::new(new_pane_group.clone());
+        new_tab.set_project_path(self.active_project_path.clone());
+        self.tabs.push(new_tab);
         let new_tab_index = self.tab_count() - 1;
         self.activate_tab_internal(new_tab_index, ctx);
 
@@ -10182,6 +10187,10 @@ impl Workspace {
                         .map_or(SelectedTabColor::Unset, |tab| tab.selected_color),
                     left_panel,
                     right_panel,
+                    project_path: self
+                        .tabs
+                        .get(tab_index)
+                        .and_then(|tab| tab.project_path().map(str::to_owned)),
                 }
             })
             .filter(|tab| {
@@ -11193,6 +11202,12 @@ impl Workspace {
                     }
                 }
             }
+
+            // Tag the new tab with the workspace's currently-active project so
+            // the projects rail can filter the top tab bar correctly. Restored
+            // tabs are tagged separately by the snapshot restore path.
+            let inherited_project_path = self.active_project_path.clone();
+            self.tabs[self.active_tab_index].set_project_path(inherited_project_path);
         }
 
         // If the previous tab's left panel was open, maintain that state with the new tab
@@ -11228,11 +11243,13 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
+        let mut new_tab = TabData::new(new_pane_group);
+        new_tab.set_project_path(self.active_project_path.clone());
         if self.tab_count() == 0 {
-            self.tabs.push(TabData::new(new_pane_group));
+            self.tabs.push(new_tab);
             self.activate_tab_internal(self.tab_count() - 1, ctx);
         } else {
-            self.tabs.insert(new_idx, TabData::new(new_pane_group));
+            self.tabs.insert(new_idx, new_tab);
             self.activate_tab_internal(new_idx, ctx);
         }
     }
@@ -11767,7 +11784,9 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
-        self.tabs.push(TabData::new(new_pane_group.clone()));
+        let mut new_tab = TabData::new(new_pane_group.clone());
+        new_tab.set_project_path(self.active_project_path.clone());
+        self.tabs.push(new_tab);
         let new_tab_index = self.tab_count() - 1;
         self.activate_tab_internal(new_tab_index, ctx);
 
@@ -20141,11 +20160,26 @@ impl Workspace {
 
     fn move_tab_to_project(
         &mut self,
-        _tab_id: i32,
-        _project_path: Option<String>,
-        _ctx: &mut ViewContext<Self>,
+        tab_id: i32,
+        project_path: Option<String>,
+        ctx: &mut ViewContext<Self>,
     ) {
-        log::info!("TODO Phase G: move_tab_to_project");
+        // The C2 action keys tabs by their pane-group `EntityId` (cast to
+        // `i32` for the action payload). Map back and update the matching tab.
+        let target_id = EntityId::from_usize(tab_id as usize);
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.pane_group.id() == target_id)
+        else {
+            log::warn!("move_tab_to_project: tab {tab_id} not found");
+            return;
+        };
+        tab.set_project_path(project_path);
+        ctx.notify();
+        // Persistence is handled by the snapshot path: `MoveTabToProject`
+        // already returns true from `should_save_app_state_on_action`, which
+        // dispatches `workspace:save_app` after this handler returns.
     }
 
     fn suppress_move_suggestion(&mut self, _tab_id: i32) {
