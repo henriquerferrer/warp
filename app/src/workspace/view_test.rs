@@ -3096,3 +3096,178 @@ fn vertical_tabs_show_only_active_project_panes() {
         });
     });
 }
+
+/// Phase J: high-level integration test for the projects rail's full
+/// pin -> switch -> cwd-toast -> move flow.
+///
+/// The original plan suggested wiring this into `crates/integration`'s custom
+/// Builder/TestStep framework, but that framework spins a real terminal
+/// window through a separate binary and is intended for end-to-end UI/PTY
+/// flows. The behaviors we want to exercise here (rail model, tab tagging,
+/// `HandlePaneCwdChange` -> toast, `MoveTabToProject` -> tab reassign) are
+/// fully synchronous workspace-level state changes and don't need a PTY,
+/// renderer, or real shell. We therefore land Phase J as a single unit
+/// integration test in this file, reusing the existing `App::test` +
+/// `mock_workspace` harness, and observe the toast by subscribing to
+/// `WorkspaceToastStack` events directly (the singleton is event-only --
+/// it doesn't expose a queryable list -- so a subscription captures the
+/// `AddEphemeralToast` payload that `push_move_to_project_toast` would
+/// have rendered into the workspace's `DismissibleToastStack` view).
+#[test]
+fn rail_pin_switch_cwd_toast_and_move_flow() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+
+        // Subscribe to the workspace toast stack singleton so we can detect
+        // the `AddEphemeralToast` event emitted by `push_move_to_project_toast`.
+        // The singleton is event-only (it doesn't expose a queryable list of
+        // active toasts -- the workspace view subscribes to it and forwards
+        // into a `DismissibleToastStack` view), so a subscription here is the
+        // direct way to observe that the toast path fired. `main_text` on
+        // `DismissibleToast` is private, so we count `AddEphemeralToast` events
+        // instead of inspecting the message; the move-tab assertion below
+        // closes the loop on the toast carrying the right action.
+        let ephemeral_toast_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        {
+            let ephemeral_toast_count = ephemeral_toast_count.clone();
+            app.update(|ctx| {
+                let handle = WorkspaceToastStack::handle(ctx);
+                ctx.subscribe_to_model(&handle, move |_, event, _| {
+                    if let WorkspaceToastStackEvent::AddEphemeralToast { .. } = event {
+                        *ephemeral_toast_count.borrow_mut() += 1;
+                    }
+                });
+            });
+        }
+
+        // (1) Pin two projects: /repos/a (red, "A") and /repos/b (blue, "B").
+        // The rail model is a singleton registered by `initialize_app`.
+        workspace.update(&mut app, |_, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin(
+                    "/repos/a".to_string(),
+                    "a".to_string(),
+                    "red".to_string(),
+                    "A".to_string(),
+                    ctx,
+                );
+                m.pin(
+                    "/repos/b".to_string(),
+                    "b".to_string(),
+                    "blue".to_string(),
+                    "B".to_string(),
+                    ctx,
+                );
+            });
+        });
+
+        // (2) Switch to /repos/a and add a terminal tab. New tabs inherit
+        // `active_project_path`, so this tab is tagged with /repos/a.
+        // (3) Switch to /repos/b and add a terminal tab tagged with /repos/b.
+        // (4) Switch back to /repos/a and assert exactly one visible tab is
+        // tagged with /repos/a.
+        let visible_tab_id = workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/a".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/b".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/a".to_string()),
+                },
+                ctx,
+            );
+
+            let visible = workspace.visible_tabs();
+            assert_eq!(
+                visible.len(),
+                1,
+                "expected exactly one visible tab under /repos/a, got {}",
+                visible.len()
+            );
+            assert_eq!(visible[0].1.project_path(), Some("/repos/a"));
+
+            // Capture the tab id (== owning pane group EntityId) for the
+            // cwd-change and move-tab steps below.
+            visible[0].1.pane_group.id()
+        });
+
+        // (5) Trigger a cwd change on the visible /repos/a tab to a path inside
+        // /repos/b. This bypasses the WorkingDirectoriesModel subscription and
+        // exercises the toast path directly. Expect a move-suggestion toast.
+        let baseline_toast_count = *ephemeral_toast_count.borrow();
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::HandlePaneCwdChange {
+                    pane_id: visible_tab_id,
+                    new_cwd: "/repos/b/src/lib.rs".to_string(),
+                },
+                ctx,
+            );
+        });
+
+        let after_toast_count = *ephemeral_toast_count.borrow();
+        assert_eq!(
+            after_toast_count,
+            baseline_toast_count + 1,
+            "HandlePaneCwdChange should have caused push_move_to_project_toast \
+             to emit exactly one AddEphemeralToast on WorkspaceToastStack",
+        );
+
+        // (6) Dispatch MoveTabToProject and confirm the tab is now tagged
+        // with /repos/b. After this, switching to /repos/b should make the
+        // tab visible there (sanity check that the move took effect end-to-end).
+        let tab_id_payload = visible_tab_id.as_usize() as i32;
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(
+                &WorkspaceAction::MoveTabToProject {
+                    tab_id: tab_id_payload,
+                    project_path: Some("/repos/b".to_string()),
+                },
+                ctx,
+            );
+
+            let moved = workspace
+                .tabs
+                .iter()
+                .find(|t| t.pane_group.id() == visible_tab_id)
+                .expect("moved tab should still exist after MoveTabToProject");
+            assert_eq!(
+                moved.project_path(),
+                Some("/repos/b"),
+                "MoveTabToProject should have re-tagged the tab to /repos/b",
+            );
+
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/repos/b".to_string()),
+                },
+                ctx,
+            );
+            let visible_under_b = workspace.visible_tabs();
+            assert!(
+                visible_under_b
+                    .iter()
+                    .any(|(_, t)| t.pane_group.id() == visible_tab_id),
+                "moved tab should be visible under /repos/b after the move",
+            );
+        });
+    });
+}
