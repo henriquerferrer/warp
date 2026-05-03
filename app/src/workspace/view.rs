@@ -349,7 +349,6 @@ use crate::util::bindings::{
 use crate::util::links;
 use crate::util::traffic_lights::{traffic_light_data, TrafficLightMouseStates, TrafficLightSide};
 use crate::util::truncation::truncate_from_end;
-#[cfg(target_family = "wasm")]
 use crate::view_components::action_button::ActionButton;
 use crate::view_components::callout_bubble::{
     render_callout_bubble, CalloutArrowDirection, CalloutArrowPosition, CalloutBubbleConfig,
@@ -1063,6 +1062,11 @@ pub struct Workspace {
     /// `DraggableState`s keyed by project path and the current drop-target
     /// hover index. Read by the rail renderer; no other surface touches it.
     rail_view_state: crate::workspace::rail::view::RailViewState,
+    /// Phase G: `(tab_id, target_project_path)` pairs the user has chosen to
+    /// suppress move suggestions for. `(tab_id, "")` means "suppress all
+    /// targets for this tab" — the broad-suppress shortcut produced by the
+    /// toast's "Don't suggest for this tab" link.
+    move_suggestion_suppressions: HashSet<(EntityId, String)>,
 }
 
 impl Workspace {
@@ -2828,6 +2832,28 @@ impl Workspace {
         let working_directories_model =
             ctx.add_model(|_| pane_group::WorkingDirectoriesModel::new());
 
+        // Phase G: subscribe to cwd-change events from the pane group's
+        // `WorkingDirectoriesModel`. When the focused terminal in a pane
+        // group changes its repo (or CDs into a different one), dispatch
+        // `HandlePaneCwdChange` so the workspace can decide whether to
+        // surface a "move to project" toast.
+        ctx.subscribe_to_model(
+            &working_directories_model,
+            |_me, _, event, ctx| {
+                if let pane_group::WorkingDirectoriesEvent::FocusedRepoChanged {
+                    pane_group_id,
+                    focused_repo: Some(repo),
+                    ..
+                } = event
+                {
+                    ctx.dispatch_typed_action(&WorkspaceAction::HandlePaneCwdChange {
+                        pane_id: *pane_group_id,
+                        new_cwd: repo.to_string_lossy().into_owned(),
+                    });
+                }
+            },
+        );
+
         let left_panel_views = Self::compute_left_panel_views(ctx);
 
         let left_panel_view = ctx.add_typed_action_view(|ctx| {
@@ -3298,6 +3324,7 @@ impl Workspace {
             active_project_path: None,
             last_active_tab_by_project: HashMap::new(),
             rail_view_state: Default::default(),
+            move_suggestion_suppressions: HashSet::new(),
         };
 
         ws.configure_new_workspace(workspace_setting, ctx);
@@ -20399,8 +20426,117 @@ impl Workspace {
         // dispatches `workspace:save_app` after this handler returns.
     }
 
-    fn suppress_move_suggestion(&mut self, _tab_id: i32) {
-        log::info!("TODO Phase G: suppress_move_suggestion");
+    fn suppress_move_suggestion(&mut self, tab_id: i32) {
+        let tab_id = EntityId::from_usize(tab_id as usize);
+        // Broad-suppress: future suggestions for this tab in any target are
+        // silenced. The empty-string second component is the sentinel used
+        // when checking suppressions in `handle_pane_cwd_change`.
+        self.move_suggestion_suppressions
+            .insert((tab_id, String::new()));
+        log::info!("rail: suppressed move suggestions for tab {tab_id:?}");
+    }
+
+    /// Phase G: respond to a pane's working directory changing. When the new
+    /// cwd lands inside a pinned project's primary directory and the owning
+    /// tab isn't already in that project, surface a `DismissibleToast`
+    /// offering to move the tab there. Per-`(tab, project)` suppressions are
+    /// honored (and the toast's "Don't suggest for this tab" link broadens
+    /// the suppression to all targets for that tab).
+    fn handle_pane_cwd_change(
+        &mut self,
+        pane_id: EntityId,
+        new_cwd: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        // The trigger is keyed by pane group id (== tab id) since the
+        // `WorkingDirectoriesEvent::FocusedRepoChanged` event reports
+        // `pane_group_id`. So `pane_id` here is the tab id.
+        let tab_id = pane_id;
+        let Some(tab) = self.tabs.iter().find(|t| t.pane_group.id() == tab_id) else {
+            return;
+        };
+
+        // Match cwd against pinned projects.
+        let target = RailProjectsModel::as_ref(ctx).match_pinned_project_for_path(&new_cwd);
+
+        // Only suggest when the cwd points to a different project than the
+        // tab's current project path.
+        let current = tab.project_path().map(String::from);
+        if target == current {
+            return;
+        }
+
+        let Some(target_path) = target else {
+            return;
+        };
+
+        // Debounce: respect both per-target and broad-suppress entries.
+        let suppressed_for_any = self
+            .move_suggestion_suppressions
+            .iter()
+            .any(|(t, target)| *t == tab_id && target.is_empty());
+        let suppressed_for_target = self
+            .move_suggestion_suppressions
+            .contains(&(tab_id, target_path.clone()));
+        if suppressed_for_any || suppressed_for_target {
+            return;
+        }
+
+        // Record this `(tab, target)` so subsequent cwd ticks into the same
+        // project don't re-trigger the toast until the user dismisses or
+        // explicitly re-enters the directory after suppression resets.
+        self.move_suggestion_suppressions
+            .insert((tab_id, target_path.clone()));
+
+        self.push_move_to_project_toast(tab_id, target_path, ctx);
+    }
+
+    fn push_move_to_project_toast(
+        &mut self,
+        tab_id: EntityId,
+        target_path: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let project_name = RailProjectsModel::as_ref(ctx)
+            .get(&target_path)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| target_path.clone());
+
+        let toast_text = format!(
+            "This tab moved into {} — move to project {}?",
+            target_path, project_name
+        );
+
+        let tab_id_payload = tab_id.as_usize() as i32;
+        let target_path_for_button = target_path.clone();
+        let move_button = ctx.add_typed_action_view(move |_ctx| {
+            let target_path = target_path_for_button.clone();
+            ActionButton::new("Move", crate::view_components::action_button::PrimaryTheme)
+                .with_size(crate::view_components::action_button::ButtonSize::Small)
+                .on_click(move |ctx| {
+                    ctx.dispatch_typed_action(WorkspaceAction::MoveTabToProject {
+                        tab_id: tab_id_payload,
+                        project_path: Some(target_path.clone()),
+                    });
+                })
+        });
+
+        let suppress_link = ToastLink::new("Don't suggest for this tab".to_string())
+            .with_onclick_action(WorkspaceAction::SuppressMoveSuggestion {
+                tab_id: tab_id_payload,
+            });
+
+        let toast = DismissibleToast::default(toast_text)
+            .with_action_button(move_button)
+            .with_link(suppress_link);
+
+        let window_id = self.window_id;
+        ToastStack::handle(ctx).update(ctx, |stack, ctx| {
+            stack.add_ephemeral_toast(toast, window_id, ctx);
+        });
+
+        // Telemetry placeholder — Phase I will wire the real event.
+        log::info!("rail: showed move suggestion for tab {tab_id:?} -> {target_path}");
     }
 }
 
@@ -22474,6 +22610,9 @@ impl TypedActionView for Workspace {
             }
             SuppressMoveSuggestion { tab_id } => {
                 self.suppress_move_suggestion(*tab_id);
+            }
+            HandlePaneCwdChange { pane_id, new_cwd } => {
+                self.handle_pane_cwd_change(*pane_id, new_cwd.clone(), ctx);
             }
         };
         if action.should_save_app_state_on_action() {

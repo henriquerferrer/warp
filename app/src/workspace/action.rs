@@ -345,6 +345,17 @@ pub enum WorkspaceAction {
     SuppressMoveSuggestion {
         tab_id: i32,
     },
+    /// Phase G: dispatched when a pane's working directory changes to a path
+    /// that lies inside a different pinned project's primary directory. The
+    /// workspace handler decides whether to surface a toast suggesting a move
+    /// (subject to per-`(tab, project)` debouncing).
+    HandlePaneCwdChange {
+        /// Identifier of the pane whose cwd changed. We use the owning pane
+        /// group's `EntityId` (which mirrors the tab id used elsewhere by the
+        /// rail) since `WorkingDirectoriesEvent` is keyed by pane group.
+        pane_id: EntityId,
+        new_cwd: String,
+    },
     ToggleVerticalTabsSettingsPopup,
     SetVerticalTabsDisplayGranularity(VerticalTabsDisplayGranularity),
     SetVerticalTabsTabItemMode(VerticalTabsTabItemMode),
@@ -1025,7 +1036,8 @@ impl WorkspaceAction {
             | TabConfigSidecarRemoveConfig { .. }
             | OpenSettingsFile
             | FixSettingsWithOz { .. }
-            | OpenNetworkLogPane => false,
+            | OpenNetworkLogPane
+            | HandlePaneCwdChange { .. } => false,
             #[cfg(debug_assertions)]
             ShowHoaOnboardingFlow => false,
             #[cfg(target_family = "wasm")]
