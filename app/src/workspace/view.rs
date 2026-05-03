@@ -20292,6 +20292,28 @@ impl Workspace {
         ctx.notify();
     }
 
+    fn cycle_active_project(&mut self, delta: i32, ctx: &mut ViewContext<Self>) {
+        // Order: Inbox first, then pinned by rail_position.
+        let pinned: Vec<Option<String>> = std::iter::once(None)
+            .chain(
+                RailProjectsModel::as_ref(ctx)
+                    .pinned_projects()
+                    .into_iter()
+                    .map(|p| Some(p.path)),
+            )
+            .collect();
+
+        let current_idx = pinned
+            .iter()
+            .position(|p| *p == self.active_project_path)
+            .unwrap_or(0);
+        let new_idx =
+            ((current_idx as i32 + delta).rem_euclid(pinned.len() as i32)) as usize;
+        if let Some(target) = pinned.get(new_idx) {
+            self.switch_active_project(target.clone(), ctx);
+        }
+    }
+
     /// Switches the active tab to the most-recently-focused tab in
     /// `project_path` (or Inbox when `None`). If that tab no longer exists,
     /// falls back to the first tab tagged with the same project. If no tab in
@@ -22563,6 +22585,17 @@ impl TypedActionView for Workspace {
             }
             SwitchActiveProject { project_path } => {
                 self.switch_active_project(project_path.clone(), ctx);
+            }
+            SwitchActiveProjectByRailPosition(n) => {
+                let pinned = RailProjectsModel::as_ref(ctx).pinned_projects();
+                let target = pinned.get(n.saturating_sub(1)).map(|p| p.path.clone());
+                self.switch_active_project(target, ctx);
+            }
+            NextProject => {
+                self.cycle_active_project(1, ctx);
+            }
+            PrevProject => {
+                self.cycle_active_project(-1, ctx);
             }
             PinProject {
                 path,

@@ -560,6 +560,102 @@ pub fn init(app: &mut AppContext) {
         .with_group(bindings::BindingGroup::Navigation.as_str())
         .with_key_binding("cmdorctrl-9"),
         EditableBinding::new(
+            "workspace:activate_inbox",
+            "Switch to Inbox project",
+            WorkspaceAction::SwitchActiveProject { project_path: None },
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-0"),
+        EditableBinding::new(
+            "workspace:activate_first_project",
+            "Switch to 1st pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(1),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-1"),
+        EditableBinding::new(
+            "workspace:activate_second_project",
+            "Switch to 2nd pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(2),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-2"),
+        EditableBinding::new(
+            "workspace:activate_third_project",
+            "Switch to 3rd pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(3),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-3"),
+        EditableBinding::new(
+            "workspace:activate_fourth_project",
+            "Switch to 4th pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(4),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-4"),
+        EditableBinding::new(
+            "workspace:activate_fifth_project",
+            "Switch to 5th pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(5),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-5"),
+        EditableBinding::new(
+            "workspace:activate_sixth_project",
+            "Switch to 6th pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(6),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-6"),
+        EditableBinding::new(
+            "workspace:activate_seventh_project",
+            "Switch to 7th pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(7),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-7"),
+        EditableBinding::new(
+            "workspace:activate_eighth_project",
+            "Switch to 8th pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(8),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-8"),
+        EditableBinding::new(
+            "workspace:activate_ninth_project",
+            "Switch to 9th pinned project",
+            WorkspaceAction::SwitchActiveProjectByRailPosition(9),
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_key_binding("cmdorctrl-ctrl-9"),
+        EditableBinding::new(
+            "workspace:next_project",
+            "Switch to next project",
+            WorkspaceAction::NextProject,
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_mac_key_binding("cmd-ctrl-tab"),
+        EditableBinding::new(
+            "workspace:prev_project",
+            "Switch to previous project",
+            WorkspaceAction::PrevProject,
+        )
+        .with_context_predicate(id!("Workspace"))
+        .with_group(bindings::BindingGroup::Navigation.as_str())
+        .with_mac_key_binding("cmd-ctrl-shift-tab"),
+        EditableBinding::new(
             "workspace:activate_prev_tab",
             "Activate previous tab",
             WorkspaceAction::ActivatePrevTab,

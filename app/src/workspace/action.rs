@@ -294,6 +294,10 @@ pub enum WorkspaceAction {
     SwitchActiveProject {
         project_path: Option<String>,
     },
+    /// Switch to the Nth pinned project in the rail (1-based, like ActivateTabByNumber).
+    SwitchActiveProjectByRailPosition(usize),
+    NextProject,
+    PrevProject,
     PinProject {
         path: String,
         name: String,
@@ -844,6 +848,9 @@ impl WorkspaceAction {
             | SelectTabConfig(_)
             | ToggleVerticalTabsPanel
             | SwitchActiveProject { .. }
+            | SwitchActiveProjectByRailPosition(_)
+            | NextProject
+            | PrevProject
             | PinProject { .. }
             | UnpinProject { .. }
             | RenameProject { .. }
