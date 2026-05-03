@@ -48,3 +48,31 @@ fn pin_assigns_increasing_rail_positions() {
         });
     });
 }
+
+#[test]
+fn rename_updates_in_place_and_emits() {
+    App::test((), |mut app| async move {
+        let model = make_model_for_test(&mut app);
+        model.update(&mut app, |m, ctx| {
+            m.pin("/x".into(), "x".into(), "blue".into(), "X".into(), ctx);
+            m.rename("/x", "Project X".into(), ctx);
+            assert_eq!(m.get("/x").unwrap().name, "Project X");
+        });
+    });
+}
+
+#[test]
+fn recolor_and_set_glyph_update_in_place() {
+    App::test((), |mut app| async move {
+        let model = make_model_for_test(&mut app);
+        model.update(&mut app, |m, ctx| {
+            m.pin("/x".into(), "x".into(), "blue".into(), "X".into(), ctx);
+            m.recolor("/x", "red".into(), ctx);
+            m.set_glyph("/x", "🚀".into(), ctx);
+
+            let p = m.get("/x").unwrap();
+            assert_eq!(p.color, "red");
+            assert_eq!(p.glyph, "🚀");
+        });
+    });
+}

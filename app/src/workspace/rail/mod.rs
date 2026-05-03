@@ -117,6 +117,39 @@ impl RailProjectsModel {
         }
     }
 
+    pub fn rename(&mut self, path: &str, new_name: String, ctx: &mut ModelContext<Self>) {
+        if let Some(p) = self.pinned.get_mut(path) {
+            p.name = new_name;
+            let snapshot = p.clone();
+            self.emit_save(&snapshot);
+            ctx.emit(RailProjectEvent::Updated {
+                path: path.to_string(),
+            });
+        }
+    }
+
+    pub fn recolor(&mut self, path: &str, new_color: String, ctx: &mut ModelContext<Self>) {
+        if let Some(p) = self.pinned.get_mut(path) {
+            p.color = new_color;
+            let snapshot = p.clone();
+            self.emit_save(&snapshot);
+            ctx.emit(RailProjectEvent::Updated {
+                path: path.to_string(),
+            });
+        }
+    }
+
+    pub fn set_glyph(&mut self, path: &str, new_glyph: String, ctx: &mut ModelContext<Self>) {
+        if let Some(p) = self.pinned.get_mut(path) {
+            p.glyph = new_glyph;
+            let snapshot = p.clone();
+            self.emit_save(&snapshot);
+            ctx.emit(RailProjectEvent::Updated {
+                path: path.to_string(),
+            });
+        }
+    }
+
     fn next_rail_position(&self) -> i32 {
         self.pinned
             .values()
