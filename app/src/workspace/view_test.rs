@@ -3070,10 +3070,12 @@ fn vertical_tabs_show_only_active_project_panes() {
             );
             workspace.add_terminal_tab(false, ctx);
 
-            // Switch back to /a. Only the /a-tagged tab should be visible; the
+            // Switch back to /a. Only the /a-tagged tabs should be visible; the
             // /b-tagged tab still exists in `workspace.tabs` but is filtered
             // out of `visible_tabs`. The starter tab created by `mock_workspace`
-            // belongs to Inbox (None) and is also hidden under /a.
+            // belongs to Inbox (None) and is also hidden under /a. Two tabs are
+            // /a-tagged: the welcome tab created by the initial switch to /a
+            // (when /a had zero tabs) and the terminal tab added afterward.
             workspace.handle_action(
                 &WorkspaceAction::SwitchActiveProject {
                     project_path: Some("/a".to_string()),
@@ -3084,11 +3086,14 @@ fn vertical_tabs_show_only_active_project_panes() {
             let visible = workspace.visible_tabs();
             assert_eq!(
                 visible.len(),
-                1,
-                "expected exactly one visible tab under /a, got {}",
+                2,
+                "expected two visible tabs under /a (welcome + terminal), got {}",
                 visible.len()
             );
-            assert_eq!(visible[0].1.project_path(), Some("/a"));
+            assert!(
+                visible.iter().all(|(_, t)| t.project_path() == Some("/a")),
+                "every visible tab under /a should be tagged with /a",
+            );
 
             // Sanity: total tab count exceeds visible count, confirming the
             // filter is doing the work (and not just reflecting tab deletion).
@@ -3196,17 +3201,26 @@ fn rail_pin_switch_cwd_toast_and_move_flow() {
             );
 
             let visible = workspace.visible_tabs();
+            // Two tabs are tagged with /repos/a: the welcome tab created by
+            // the initial switch (when /repos/a had no tabs) and the terminal
+            // tab added immediately afterward.
             assert_eq!(
                 visible.len(),
-                1,
-                "expected exactly one visible tab under /repos/a, got {}",
+                2,
+                "expected two visible tabs under /repos/a, got {}",
                 visible.len()
             );
-            assert_eq!(visible[0].1.project_path(), Some("/repos/a"));
+            assert!(
+                visible
+                    .iter()
+                    .all(|(_, t)| t.project_path() == Some("/repos/a")),
+                "every visible tab under /repos/a should be tagged with /repos/a",
+            );
 
-            // Capture the tab id (== owning pane group EntityId) for the
-            // cwd-change and move-tab steps below.
-            visible[0].1.pane_group.id()
+            // Capture the terminal tab's id (== owning pane group EntityId)
+            // for the cwd-change and move-tab steps below. The terminal tab is
+            // the second /repos/a-tagged tab; the first is the welcome tab.
+            visible[1].1.pane_group.id()
         });
 
         // (5) Trigger a cwd change on the visible /repos/a tab to a path inside
@@ -3641,20 +3655,9 @@ fn rail_switching_to_zero_tab_project_creates_welcome() {
             let new_tab_count = workspace.tabs.len();
             assert_eq!(new_tab_count, initial_tab_count + 1);
 
-            // BEHAVIOR DIVERGENCE: per the comment in
-            // `activate_last_focused_tab_in_project`, the new welcome tab is
-            // expected to be auto-tagged with the new project_path because
-            // `add_tab_with_pane_layout` would normally inherit
-            // `self.active_project_path`. In practice that auto-tagging is
-            // skipped for `PanesLayout::Snapshot(_)` (treated as restoration),
-            // and `add_welcome_tab` uses `Snapshot`. So the freshly created
-            // welcome tab currently has `project_path == None` and is hidden
-            // from `visible_tabs()` under the new active project. This test
-            // locks in the current behavior; if the welcome tagging is fixed,
-            // both assertions below should flip to `Some("/proj-a")` and `1`.
-            let last = workspace.tabs.last().unwrap();
-            assert_eq!(last.project_path(), None);
-            assert_eq!(workspace.visible_tabs().len(), 0);
+            let active = workspace.tabs.last().unwrap();
+            assert_eq!(active.project_path(), Some("/proj-a"));
+            assert_eq!(workspace.visible_tabs().len(), 1);
         });
     });
 }

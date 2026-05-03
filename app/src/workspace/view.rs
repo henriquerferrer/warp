@@ -20360,12 +20360,16 @@ impl Workspace {
         }
 
         // No tab in this window belongs to the project — create a fresh
-        // welcome tab for it. `add_welcome_tab` calls `add_tab_with_pane_layout`
-        // which auto-tags new tabs from `self.active_project_path`. Since
-        // `switch_active_project` already updated `active_project_path` to the
-        // new project before calling us, the welcome tab will be tagged
-        // correctly without any explicit override.
+        // welcome tab for it. `add_welcome_tab` builds the tab with
+        // `PanesLayout::Snapshot(_)`, which `add_tab_with_pane_layout` treats
+        // as a restoration and therefore *skips* the auto-tag step that would
+        // otherwise inherit `self.active_project_path`. So we tag the new tab
+        // explicitly here to keep it visible under the active project's filter.
         self.add_welcome_tab(ctx);
+        let project_path = self.active_project_path.clone();
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.set_project_path(project_path);
+        }
     }
 
     fn pin_project(
