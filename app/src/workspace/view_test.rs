@@ -3608,3 +3608,170 @@ fn rail_toast_debounce_per_target() {
         );
     });
 }
+
+#[test]
+fn rail_switching_to_zero_tab_project_creates_welcome() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+
+        workspace.update(&mut app, |workspace, ctx| {
+            // Pin a project; do not add any tabs to it.
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin(
+                    "/proj-a".into(),
+                    "a".into(),
+                    "blue".into(),
+                    "A".into(),
+                    ctx,
+                );
+            });
+
+            let initial_tab_count = workspace.tabs.len();
+
+            // Switch to the project. With zero tabs in it, the workspace
+            // should create a welcome tab tagged with that project.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/proj-a".into()),
+                },
+                ctx,
+            );
+
+            let new_tab_count = workspace.tabs.len();
+            assert_eq!(new_tab_count, initial_tab_count + 1);
+
+            // BEHAVIOR DIVERGENCE: per the comment in
+            // `activate_last_focused_tab_in_project`, the new welcome tab is
+            // expected to be auto-tagged with the new project_path because
+            // `add_tab_with_pane_layout` would normally inherit
+            // `self.active_project_path`. In practice that auto-tagging is
+            // skipped for `PanesLayout::Snapshot(_)` (treated as restoration),
+            // and `add_welcome_tab` uses `Snapshot`. So the freshly created
+            // welcome tab currently has `project_path == None` and is hidden
+            // from `visible_tabs()` under the new active project. This test
+            // locks in the current behavior; if the welcome tagging is fixed,
+            // both assertions below should flip to `Some("/proj-a")` and `1`.
+            let last = workspace.tabs.last().unwrap();
+            assert_eq!(last.project_path(), None);
+            assert_eq!(workspace.visible_tabs().len(), 0);
+        });
+    });
+}
+
+#[test]
+fn rail_switch_to_same_project_is_noop() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+
+        workspace.update(&mut app, |workspace, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin(
+                    "/proj-a".into(),
+                    "a".into(),
+                    "blue".into(),
+                    "A".into(),
+                    ctx,
+                );
+            });
+
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/proj-a".into()),
+                },
+                ctx,
+            );
+
+            let tab_count_after_switch = workspace.tabs.len();
+            let active_tab_idx = workspace.active_tab_index();
+
+            // Same-project switch must be a no-op: no new welcome tab,
+            // no change in active_tab_index.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/proj-a".into()),
+                },
+                ctx,
+            );
+
+            assert_eq!(workspace.tabs.len(), tab_count_after_switch);
+            assert_eq!(workspace.active_tab_index(), active_tab_idx);
+        });
+    });
+}
+
+#[test]
+fn rail_switch_by_rail_position_falls_back_to_inbox_when_oob() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+
+        workspace.update(&mut app, |workspace, ctx| {
+            // Two pinned projects.
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin("/a".into(), "a".into(), "red".into(), "A".into(), ctx);
+                m.pin("/b".into(), "b".into(), "blue".into(), "B".into(), ctx);
+            });
+
+            // Position 1 -> /a (1-based).
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProjectByRailPosition(1),
+                ctx,
+            );
+            assert_eq!(workspace.active_project_path(), Some("/a"));
+
+            // Position 5 is out of bounds (only 2 pinned). Per the handler
+            // implementation in view.rs, the lookup returns None and we
+            // call switch_active_project(None, ctx) -> Inbox.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProjectByRailPosition(5),
+                ctx,
+            );
+            assert_eq!(workspace.active_project_path(), None);
+        });
+    });
+}
+
+#[test]
+fn rail_next_prev_project_wrap_around() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+
+        workspace.update(&mut app, |workspace, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin("/a".into(), "a".into(), "red".into(), "A".into(), ctx);
+                m.pin("/b".into(), "b".into(), "blue".into(), "B".into(), ctx);
+            });
+
+            // Cycle order is [None (Inbox), Some("/a"), Some("/b")].
+            // Start at None (default).
+            assert_eq!(workspace.active_project_path(), None);
+
+            // NextProject: None -> /a.
+            workspace.handle_action(&WorkspaceAction::NextProject, ctx);
+            assert_eq!(workspace.active_project_path(), Some("/a"));
+
+            // NextProject: /a -> /b.
+            workspace.handle_action(&WorkspaceAction::NextProject, ctx);
+            assert_eq!(workspace.active_project_path(), Some("/b"));
+
+            // NextProject: /b wraps back to None (Inbox).
+            workspace.handle_action(&WorkspaceAction::NextProject, ctx);
+            assert_eq!(workspace.active_project_path(), None);
+
+            // PrevProject from None wraps to /b (the last entry).
+            workspace.handle_action(&WorkspaceAction::PrevProject, ctx);
+            assert_eq!(workspace.active_project_path(), Some("/b"));
+
+            // PrevProject: /b -> /a.
+            workspace.handle_action(&WorkspaceAction::PrevProject, ctx);
+            assert_eq!(workspace.active_project_path(), Some("/a"));
+
+            // PrevProject: /a -> None.
+            workspace.handle_action(&WorkspaceAction::PrevProject, ctx);
+            assert_eq!(workspace.active_project_path(), None);
+        });
+    });
+}
