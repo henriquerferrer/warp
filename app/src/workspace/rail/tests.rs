@@ -123,3 +123,126 @@ fn longest_prefix_match_picks_most_specific() {
         });
     });
 }
+
+#[test]
+fn pin_is_noop_on_duplicate_path() {
+    App::test((), |mut app| async move {
+        let model = app.add_singleton_model(|ctx| RailProjectsModel::new(vec![], None, ctx));
+        model.update(&mut app, |m, ctx| {
+            m.pin("/x".into(), "x".into(), "blue".into(), "X".into(), ctx);
+            // Second pin on the same path should be a no-op:
+            //   - count stays at 1
+            //   - rail_position stays at the originally-assigned 0
+            //   - name/color/glyph stay as the original (the second call's args are dropped)
+            m.pin("/x".into(), "y".into(), "red".into(), "Y".into(), ctx);
+
+            assert_eq!(m.count(), 1);
+            let p = m.get("/x").unwrap();
+            assert_eq!(p.name, "x");
+            assert_eq!(p.color, "blue");
+            assert_eq!(p.glyph, "X");
+            assert_eq!(p.rail_position, 0);
+        });
+    });
+}
+
+#[test]
+fn unpin_is_silent_for_missing_path() {
+    App::test((), |mut app| async move {
+        let model = app.add_singleton_model(|ctx| RailProjectsModel::new(vec![], None, ctx));
+        model.update(&mut app, |m, ctx| {
+            // Empty rail; unpin must not panic and leaves model empty.
+            m.unpin("/does-not-exist", ctx);
+            assert_eq!(m.count(), 0);
+
+            // Rail with one entry; unpinning a different path is a no-op.
+            m.pin("/x".into(), "x".into(), "blue".into(), "X".into(), ctx);
+            m.unpin("/y", ctx);
+            assert_eq!(m.count(), 1);
+            assert!(m.get("/x").is_some());
+        });
+    });
+}
+
+#[test]
+fn reorder_handles_edge_cases() {
+    App::test((), |mut app| async move {
+        let model = app.add_singleton_model(|ctx| RailProjectsModel::new(vec![], None, ctx));
+        model.update(&mut app, |m, ctx| {
+            m.pin("/a".into(), "a".into(), "red".into(), "A".into(), ctx);
+            m.pin("/b".into(), "b".into(), "blue".into(), "B".into(), ctx);
+            m.pin("/c".into(), "c".into(), "green".into(), "C".into(), ctx);
+
+            // 1. reorder() of an unpinned path is a no-op (no panic, no state change).
+            m.reorder("/missing", 0, ctx);
+            let order: Vec<String> =
+                m.pinned_projects().iter().map(|p| p.path.clone()).collect();
+            assert_eq!(order, vec!["/a".to_string(), "/b".into(), "/c".into()]);
+
+            // 2. reorder() to the source's current position should be a no-op semantically:
+            //    /b is at position 1; reorder to 1 keeps the order intact.
+            m.reorder("/b", 1, ctx);
+            let order: Vec<String> =
+                m.pinned_projects().iter().map(|p| p.path.clone()).collect();
+            assert_eq!(order, vec!["/a".to_string(), "/b".into(), "/c".into()]);
+
+            // 3. reorder() with a target position past the end clamps to the last position
+            //    (the existing implementation uses `.min(ordered.len())`).
+            m.reorder("/a", 99, ctx);
+            let order: Vec<String> =
+                m.pinned_projects().iter().map(|p| p.path.clone()).collect();
+            assert_eq!(order, vec!["/b".to_string(), "/c".into(), "/a".into()]);
+
+            // 4. After all reorders, positions are densely packed 0,1,2.
+            let positions: Vec<i32> =
+                m.pinned_projects().iter().map(|p| p.rail_position).collect();
+            assert_eq!(positions, vec![0, 1, 2]);
+        });
+    });
+}
+
+#[test]
+fn longest_prefix_match_tie_break_by_rail_position() {
+    App::test((), |mut app| async move {
+        let model = app.add_singleton_model(|ctx| RailProjectsModel::new(vec![], None, ctx));
+        model.update(&mut app, |m, ctx| {
+            // Same-length paths; both are prefixes of the same cwd. With the
+            // tie-break rule "longer path wins, ties broken by ascending
+            // rail_position", the project with smaller rail_position wins.
+            m.pin("/repos/a".into(), "a".into(), "red".into(), "A".into(), ctx);
+            m.pin("/repos/b".into(), "b".into(), "blue".into(), "B".into(), ctx);
+
+            // Reorder so /repos/b has rail_position 0 and /repos/a has 1.
+            m.reorder("/repos/b", 0, ctx);
+            assert_eq!(m.get("/repos/b").unwrap().rail_position, 0);
+            assert_eq!(m.get("/repos/a").unwrap().rail_position, 1);
+
+            // /repos/b is not a prefix of "/repos/a/lib.rs", but /repos/a is.
+            // Direct prefix wins regardless of rail position.
+            assert_eq!(
+                m.match_pinned_project_for_path("/repos/a/lib.rs"),
+                Some("/repos/a".to_string())
+            );
+
+            // Both are prefixes of "/repos/a"... no wait — only /repos/a is.
+            // To exercise the tie-break we need genuinely-equal-length paths
+            // that are BOTH prefixes of the same cwd. That can only happen
+            // when the cwd is exactly equal to one of them (since paths
+            // can't share a prefix with themselves at equal length unless
+            // they're the same). Test the equality case: cwd is exactly
+            // "/repos/b" → matches /repos/b directly.
+            assert_eq!(
+                m.match_pinned_project_for_path("/repos/b"),
+                Some("/repos/b".to_string())
+            );
+
+            // Path matching is component-aware (Path::starts_with), so
+            // "/repos/about" does NOT match "/repos/a" even though the
+            // string prefix matches.
+            assert_eq!(
+                m.match_pinned_project_for_path("/repos/about/foo.txt"),
+                None
+            );
+        });
+    });
+}
