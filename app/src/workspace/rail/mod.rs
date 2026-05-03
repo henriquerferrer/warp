@@ -1,0 +1,120 @@
+use std::collections::BTreeMap;
+use std::sync::mpsc::SyncSender;
+
+use warpui::{Entity, ModelContext, SingletonEntity};
+
+use crate::persistence::{model::Project, ModelEvent};
+
+pub mod telemetry;
+
+#[cfg(test)]
+mod tests;
+
+/// One pinned rail entry. A subset of `Project` columns guaranteed to be non-NULL when pinned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RailProject {
+    pub path: String,
+    pub name: String,
+    pub color: String,
+    pub glyph: String,
+    pub rail_position: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum RailProjectEvent {
+    Pinned { path: String },
+    Unpinned { path: String },
+    Updated { path: String },
+    Reordered,
+}
+
+pub struct RailProjectsModel {
+    /// Pinned projects keyed by path.
+    pinned: BTreeMap<String, RailProject>,
+    model_event_sender: Option<SyncSender<ModelEvent>>,
+}
+
+impl Entity for RailProjectsModel {
+    type Event = RailProjectEvent;
+}
+
+impl SingletonEntity for RailProjectsModel {}
+
+impl RailProjectsModel {
+    pub fn new(
+        persisted: Vec<Project>,
+        model_event_sender: Option<SyncSender<ModelEvent>>,
+        _ctx: &mut ModelContext<Self>,
+    ) -> Self {
+        let pinned = persisted
+            .into_iter()
+            .filter_map(Self::row_to_rail_project)
+            .map(|p| (p.path.clone(), p))
+            .collect();
+
+        Self {
+            pinned,
+            model_event_sender,
+        }
+    }
+
+    fn row_to_rail_project(row: Project) -> Option<RailProject> {
+        Some(RailProject {
+            path: row.path,
+            name: row.name?,
+            color: row.color?,
+            glyph: row.glyph?,
+            rail_position: row.rail_position?,
+        })
+    }
+
+    /// Iterate pinned projects in rail-position order.
+    pub fn pinned_projects(&self) -> Vec<RailProject> {
+        let mut v: Vec<RailProject> = self.pinned.values().cloned().collect();
+        v.sort_by_key(|p| p.rail_position);
+        v
+    }
+
+    pub fn get(&self, path: &str) -> Option<&RailProject> {
+        self.pinned.get(path)
+    }
+
+    pub fn count(&self) -> usize {
+        self.pinned.len()
+    }
+
+    fn next_rail_position(&self) -> i32 {
+        self.pinned
+            .values()
+            .map(|p| p.rail_position)
+            .max()
+            .map(|max| max + 1)
+            .unwrap_or(0)
+    }
+
+    fn emit_save(&self, project: &RailProject) {
+        if let Some(sender) = &self.model_event_sender {
+            let event = ModelEvent::SaveProjectRail {
+                path: project.path.clone(),
+                name: project.name.clone(),
+                color: project.color.clone(),
+                glyph: project.glyph.clone(),
+                rail_position: project.rail_position,
+            };
+            if let Err(err) = sender.send(event) {
+                log::error!("Failed to save rail project: {err}");
+            }
+        }
+    }
+
+    fn emit_clear(&self, path: &str) {
+        if let Some(sender) = &self.model_event_sender {
+            let event = ModelEvent::ClearProjectRail {
+                path: path.to_string(),
+            };
+            if let Err(err) = sender.send(event) {
+                log::error!("Failed to clear rail project: {err}");
+            }
+        }
+    }
+}
