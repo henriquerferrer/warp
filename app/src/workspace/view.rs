@@ -94,6 +94,7 @@ use crate::ui_components::red_notification_dot::RedNotificationDot;
 #[cfg(feature = "local_fs")]
 use crate::util::file::external_editor::settings::OpenConversationPreference;
 use crate::workspace::bonus_grant_notification_model::BonusGrantNotificationEvent;
+use crate::workspace::rail::RailProjectsModel;
 use crate::workspace::toast_stack::ToastStack;
 use crate::workspace::view::global_search::view::GlobalSearchEntryFocus;
 use crate::workspace::view::left_panel::{
@@ -19706,6 +19707,97 @@ impl Workspace {
         // Open the URL on desktop. This does nothing if the app isn't installed.
         crate::uri::web_intent_parser::open_url_on_desktop(url);
     }
+
+    // ---- Project rail action handlers (Task C2) ---------------------------
+    //
+    // The five rail-mutation handlers (PinProject, UnpinProject, RenameProject,
+    // RecolorProject, SetProjectGlyph, ReorderProject) call into the
+    // `RailProjectsModel` singleton. Switch/Move/Suppress are stubs filled out
+    // in Phases E and G.
+
+    fn switch_active_project(
+        &mut self,
+        _project_path: Option<String>,
+        _ctx: &mut ViewContext<Self>,
+    ) {
+        log::info!("TODO Phase E: switch_active_project");
+    }
+
+    fn pin_project(
+        &mut self,
+        path: String,
+        name: String,
+        color: String,
+        glyph: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.pin(path, name, color, glyph, ctx);
+        });
+    }
+
+    fn unpin_project(&mut self, path: String, ctx: &mut ViewContext<Self>) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.unpin(&path, ctx);
+        });
+    }
+
+    fn rename_project(
+        &mut self,
+        path: String,
+        new_name: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.rename(&path, new_name, ctx);
+        });
+    }
+
+    fn recolor_project(
+        &mut self,
+        path: String,
+        new_color: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.recolor(&path, new_color, ctx);
+        });
+    }
+
+    fn set_project_glyph(
+        &mut self,
+        path: String,
+        new_glyph: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.set_glyph(&path, new_glyph, ctx);
+        });
+    }
+
+    fn reorder_project(
+        &mut self,
+        path: String,
+        new_position: i32,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.reorder(&path, new_position, ctx);
+        });
+    }
+
+    fn move_tab_to_project(
+        &mut self,
+        _tab_id: i32,
+        _project_path: Option<String>,
+        _ctx: &mut ViewContext<Self>,
+    ) {
+        log::info!("TODO Phase G: move_tab_to_project");
+    }
+
+    fn suppress_move_suggestion(&mut self, _tab_id: i32) {
+        log::info!("TODO Phase G: suppress_move_suggestion");
+    }
 }
 
 impl Entity for Workspace {
@@ -21721,6 +21813,47 @@ impl TypedActionView for Workspace {
             FinalizeDropTab => {}
             SyncTrafficLights => {
                 self.sync_window_button_visibility(ctx);
+            }
+            SwitchActiveProject { project_path } => {
+                self.switch_active_project(project_path.clone(), ctx);
+            }
+            PinProject {
+                path,
+                name,
+                color,
+                glyph,
+            } => {
+                self.pin_project(
+                    path.clone(),
+                    name.clone(),
+                    color.clone(),
+                    glyph.clone(),
+                    ctx,
+                );
+            }
+            UnpinProject { path } => {
+                self.unpin_project(path.clone(), ctx);
+            }
+            RenameProject { path, new_name } => {
+                self.rename_project(path.clone(), new_name.clone(), ctx);
+            }
+            RecolorProject { path, color } => {
+                self.recolor_project(path.clone(), color.clone(), ctx);
+            }
+            SetProjectGlyph { path, glyph } => {
+                self.set_project_glyph(path.clone(), glyph.clone(), ctx);
+            }
+            ReorderProject { path, new_position } => {
+                self.reorder_project(path.clone(), *new_position, ctx);
+            }
+            MoveTabToProject {
+                tab_id,
+                project_path,
+            } => {
+                self.move_tab_to_project(*tab_id, project_path.clone(), ctx);
+            }
+            SuppressMoveSuggestion { tab_id } => {
+                self.suppress_move_suggestion(*tab_id);
             }
         };
         if action.should_save_app_state_on_action() {
