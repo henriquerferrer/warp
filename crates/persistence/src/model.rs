@@ -42,6 +42,7 @@ pub struct Window {
     pub agent_management_filters: Option<String>,
     pub left_panel_open: Option<bool>,
     pub vertical_tabs_panel_open: Option<bool>,
+    pub active_project_path: Option<String>,
 }
 
 #[derive(Identifiable, Insertable, Queryable)]
@@ -352,6 +353,7 @@ pub struct Tab {
     pub window_id: i32,
     pub custom_title: Option<String>,
     pub color: Option<String>,
+    pub project_path: Option<String>,
 }
 
 #[derive(Insertable)]
