@@ -1054,6 +1054,11 @@ pub struct Workspace {
     /// reads this to decide which item shows the active accent. Phase E will
     /// actually filter the tab list by this value; D1 only renders.
     active_project_path: Option<String>,
+    /// Most-recently-focused tab (by pane-group `EntityId`) for each project key
+    /// in this window. Key: `Option<String>` = project_path; `None` = Inbox.
+    /// In-memory only — not persisted; on startup it's empty and the first
+    /// switch into a project falls back to "first tab in project" behavior.
+    last_active_tab_by_project: HashMap<Option<String>, EntityId>,
     /// Rail-local transient state for drag-to-reorder (Task D4): cached
     /// `DraggableState`s keyed by project path and the current drop-target
     /// hover index. Read by the rail renderer; no other surface touches it.
@@ -3244,6 +3249,7 @@ impl Workspace {
             remove_tab_config_confirmation_dialog:
                 Self::build_remove_tab_config_confirmation_dialog(ctx),
             active_project_path: None,
+            last_active_tab_by_project: HashMap::new(),
             rail_view_state: Default::default(),
         };
 
@@ -5035,6 +5041,15 @@ impl Workspace {
         } else {
             index
         };
+
+        // Remember this tab as the most-recently-focused tab for its project
+        // so a later `SwitchActiveProject` can restore the right tab. Keyed by
+        // project_path (None = Inbox) → pane-group `EntityId` (stable across
+        // index shifts when other tabs close).
+        if let Some(tab) = self.tabs.get(index) {
+            self.last_active_tab_by_project
+                .insert(tab.project_path().map(String::from), tab.pane_group.id());
+        }
 
         self.active_tab_index = index;
 
@@ -20085,14 +20100,66 @@ impl Workspace {
             }
         }
 
-        // E3 will replace this with last-active-tab restoration.
         log::info!(
-            "switched active project: {:?} -> {:?} (E3 pending: tab restoration)",
+            "switched active project: {:?} -> {:?}",
             from,
             new_path
         );
 
+        // E3: restore the last-focused tab for the project we just switched to.
+        // This re-activates whichever tab was previously focused, or falls back
+        // to the first tab in that project, or creates a fresh welcome tab if
+        // the project has no tabs in this window.
+        self.activate_last_focused_tab_in_project(new_path.as_deref(), ctx);
+
         ctx.notify();
+    }
+
+    /// Switches the active tab to the most-recently-focused tab in
+    /// `project_path` (or Inbox when `None`). If that tab no longer exists,
+    /// falls back to the first tab tagged with the same project. If no tab in
+    /// the workspace belongs to the project, creates a fresh welcome tab for
+    /// it. Called from `switch_active_project` after `active_project_path` has
+    /// been updated.
+    fn activate_last_focused_tab_in_project(
+        &mut self,
+        project_path: Option<&str>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let key = project_path.map(String::from);
+
+        // Try the remembered last-focused tab. The map stores pane-group
+        // `EntityId`s, which are stable even when tabs to the left close and
+        // shift indices. If the remembered tab has been closed, the lookup
+        // misses and we fall through to the next strategy.
+        let target_index = self
+            .last_active_tab_by_project
+            .get(&key)
+            .and_then(|saved_id| {
+                let saved_id = *saved_id;
+                self.tabs
+                    .iter()
+                    .position(|t| t.pane_group.id() == saved_id)
+            })
+            .or_else(|| {
+                // Fall back to the first tab tagged with this project.
+                self.tabs
+                    .iter()
+                    .position(|t| t.project_path().map(String::from) == key)
+            });
+
+        if let Some(idx) = target_index {
+            self.set_active_tab_index(idx, ctx);
+            return;
+        }
+
+        // No tab in this window belongs to the project — create a fresh
+        // welcome tab for it. `add_welcome_tab` calls `add_tab_with_pane_layout`
+        // which auto-tags new tabs from `self.active_project_path`. Since
+        // `switch_active_project` already updated `active_project_path` to the
+        // new project before calling us, the welcome tab will be tagged
+        // correctly without any explicit override.
+        self.add_welcome_tab(ctx);
     }
 
     fn pin_project(
