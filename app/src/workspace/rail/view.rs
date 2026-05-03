@@ -10,6 +10,7 @@
 //! context menus, drag, and the pin dialog are deferred to D2-D5.
 
 use pathfinder_color::ColorU;
+use pathfinder_geometry::vector::Vector2F;
 use warp_core::ui::color::hex_color::coloru_from_hex_string;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{Fill as ThemeFill, WarpTheme};
@@ -132,7 +133,9 @@ fn render_rail_item(
     appearance: &Appearance,
     theme: &WarpTheme,
 ) -> Box<dyn Element> {
-    let (glyph, color, action) = match &kind {
+    // `right_click_path` is `Some(path)` for project rows and `None` for
+    // Inbox; Inbox has no editable state, so no context menu (Task D3).
+    let (glyph, color, action, right_click_path) = match &kind {
         RailItemKind::Inbox => (
             // ASCII fallback: Unicode Inbox/tray glyphs aren't reliably
             // present in the bundled UI font. A solid square reads as a
@@ -140,6 +143,7 @@ fn render_rail_item(
             "■".to_string(),
             RAIL_INBOX_COLOR,
             WorkspaceAction::SwitchActiveProject { project_path: None },
+            None,
         ),
         RailItemKind::Project(project) => {
             let color = parse_project_color(&project.color);
@@ -158,6 +162,7 @@ fn render_rail_item(
                 WorkspaceAction::SwitchActiveProject {
                     project_path: Some(project.path.clone()),
                 },
+                Some(project.path.clone()),
             )
         }
     };
@@ -170,7 +175,7 @@ fn render_rail_item(
     // 2px width does not shift the tile.
     let mouse_state = MouseStateHandle::default();
     let glyph_for_closure = glyph.clone();
-    let tile = Hoverable::new(mouse_state, move |hover| {
+    let mut tile_builder = Hoverable::new(mouse_state, move |hover| {
         let tile_opacity = if is_active {
             RAIL_ACTIVE_TILE_OPACITY
         } else if hover.is_hovered() {
@@ -210,8 +215,20 @@ fn render_rail_item(
     .on_click(move |ctx, _, _| {
         ctx.dispatch_typed_action(action.clone());
     })
-    .with_cursor(Cursor::PointingHand)
-    .finish();
+    .with_cursor(Cursor::PointingHand);
+
+    // Right-click opens the rail context menu (Task D3). Inbox rows pass
+    // `None` and skip this binding — Inbox has no editable state.
+    if let Some(path) = right_click_path {
+        tile_builder = tile_builder.on_right_click(move |ctx, _, position: Vector2F| {
+            ctx.dispatch_typed_action(WorkspaceAction::ToggleRailContextMenu {
+                path: path.clone(),
+                position,
+            });
+        });
+    }
+
+    let tile = tile_builder.finish();
 
     if is_active {
         // Compose the accent bar + tile in a Stack so the bar overlays at

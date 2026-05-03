@@ -964,6 +964,11 @@ pub struct Workspace {
     header_toolbar_editor_modal: ViewHandle<HeaderToolbarEditorModal>,
     header_toolbar_context_menu: ViewHandle<Menu<WorkspaceAction>>,
     show_header_toolbar_context_menu: Option<Vector2F>,
+    /// Right-click context menu for rail items (Task D3). `Some((path, pos))`
+    /// when open; `path` identifies the project the menu acts on, `pos` is
+    /// the screen position of the click used to anchor the popup.
+    rail_context_menu: ViewHandle<Menu<WorkspaceAction>>,
+    show_rail_context_menu: Option<(String, Vector2F)>,
     theme_creator_modal: ViewHandle<ThemeCreatorModal>,
     theme_deletion_modal: ViewHandle<ThemeDeletionModal>,
     suggested_agent_mode_workflow_modal: ViewHandle<SuggestedAgentModeWorkflowModal>,
@@ -3120,6 +3125,8 @@ impl Workspace {
             header_toolbar_editor_modal: Self::build_header_toolbar_editor_modal(ctx),
             header_toolbar_context_menu: Self::build_header_toolbar_context_menu(ctx),
             show_header_toolbar_context_menu: None,
+            rail_context_menu: Self::build_rail_context_menu(ctx),
+            show_rail_context_menu: None,
             is_user_menu_open: false,
             tab_bar_pinned_by_popup: false,
             user_menu,
@@ -5600,6 +5607,19 @@ impl Workspace {
         menu
     }
 
+    fn build_rail_context_menu(
+        ctx: &mut ViewContext<Self>,
+    ) -> ViewHandle<Menu<WorkspaceAction>> {
+        let menu = ctx.add_typed_action_view(|_| Menu::new().with_drop_shadow());
+        ctx.subscribe_to_view(&menu, |me, _, event, ctx| {
+            if let MenuEvent::Close { .. } = event {
+                me.show_rail_context_menu = None;
+                ctx.notify();
+            }
+        });
+        menu
+    }
+
     fn show_header_toolbar_context_menu(
         &mut self,
         position: Vector2F,
@@ -6567,6 +6587,111 @@ impl Workspace {
         });
         self.show_tab_right_click_menu = Some((tab_index, TabContextMenuAnchor::Pointer(position)));
         ctx.focus(&self.tab_right_click_menu);
+        ctx.notify();
+    }
+
+    /// Open the right-click context menu for a rail item (Task D3).
+    ///
+    /// If the menu is already open, this closes it (toggle behavior). The
+    /// menu's items are built from the current rail-position of the project
+    /// at `path`: Move up is disabled when already at position 0, Move down
+    /// when already last, etc.
+    ///
+    /// Rename / Change color / Change glyph are stubbed in D3: they dispatch
+    /// the underlying action with placeholder values to keep scope contained.
+    /// D5's pin dialog is the natural place to share UI for those affordances.
+    pub fn toggle_rail_context_menu(
+        &mut self,
+        path: String,
+        position: Vector2F,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if self.show_rail_context_menu.is_some() {
+            self.show_rail_context_menu = None;
+            ctx.notify();
+            return;
+        }
+
+        let Some(project) = RailProjectsModel::as_ref(ctx).get(&path).cloned() else {
+            log::warn!("Tried to open rail context menu for unknown project: {path}");
+            return;
+        };
+
+        let pinned = RailProjectsModel::as_ref(ctx).pinned_projects();
+        let last_index = pinned.len().saturating_sub(1) as i32;
+        let current_position = project.rail_position;
+
+        let mut items = Vec::new();
+
+        // Rename — D3 stub: dispatches with the existing name (no-op rename)
+        // and a log warning. D5's pin dialog will host the inline editor.
+        items.push(
+            MenuItemFields::new("Rename")
+                .with_on_select_action(WorkspaceAction::RenameProject {
+                    path: path.clone(),
+                    new_name: project.name.clone(),
+                })
+                .into_item(),
+        );
+
+        // Change color — D3 stub: dispatches with the existing color.
+        items.push(
+            MenuItemFields::new("Change color")
+                .with_on_select_action(WorkspaceAction::RecolorProject {
+                    path: path.clone(),
+                    color: project.color.clone(),
+                })
+                .into_item(),
+        );
+
+        // Change glyph — D3 stub: dispatches with the existing glyph.
+        items.push(
+            MenuItemFields::new("Change glyph")
+                .with_on_select_action(WorkspaceAction::SetProjectGlyph {
+                    path: path.clone(),
+                    glyph: project.glyph.clone(),
+                })
+                .into_item(),
+        );
+
+        // Move up — disabled at position 0, otherwise current - 1.
+        let move_up_position = (current_position - 1).max(0);
+        let mut move_up = MenuItemFields::new("Move up");
+        if current_position <= 0 {
+            move_up = move_up.with_disabled(true);
+        } else {
+            move_up = move_up.with_on_select_action(WorkspaceAction::ReorderProject {
+                path: path.clone(),
+                new_position: move_up_position,
+            });
+        }
+        items.push(move_up.into_item());
+
+        // Move down — disabled at last position, otherwise current + 1.
+        let move_down_position = current_position + 1;
+        let mut move_down = MenuItemFields::new("Move down");
+        if current_position >= last_index {
+            move_down = move_down.with_disabled(true);
+        } else {
+            move_down = move_down.with_on_select_action(WorkspaceAction::ReorderProject {
+                path: path.clone(),
+                new_position: move_down_position,
+            });
+        }
+        items.push(move_down.into_item());
+
+        // Unpin — D3 dispatches directly. D5 may add a confirmation dialog
+        // when the project still has tabs in any window (per spec).
+        items.push(
+            MenuItemFields::new("Unpin")
+                .with_on_select_action(WorkspaceAction::UnpinProject { path: path.clone() })
+                .into_item(),
+        );
+
+        self.rail_context_menu
+            .update(ctx, |menu, view_ctx| menu.set_items(items, view_ctx));
+        self.show_rail_context_menu = Some((path, position));
+        ctx.focus(&self.rail_context_menu);
         ctx.notify();
     }
 
@@ -21865,6 +21990,9 @@ impl TypedActionView for Workspace {
             ReorderProject { path, new_position } => {
                 self.reorder_project(path.clone(), *new_position, ctx);
             }
+            ToggleRailContextMenu { path, position } => {
+                self.toggle_rail_context_menu(path.clone(), *position, ctx);
+            }
             MoveTabToProject {
                 tab_id,
                 project_path,
@@ -22346,6 +22474,19 @@ impl View for Workspace {
                 ChildView::new(&self.header_toolbar_context_menu).finish(),
                 OffsetPositioning::offset_from_parent(
                     position,
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::TopLeft,
+                    ChildAnchor::TopLeft,
+                ),
+            );
+        }
+
+        // Rail context menu (Task D3): anchored at the right-click position.
+        if let Some((_, position)) = &self.show_rail_context_menu {
+            stack.add_positioned_overlay_child(
+                ChildView::new(&self.rail_context_menu).finish(),
+                OffsetPositioning::offset_from_parent(
+                    *position,
                     ParentOffsetBounds::WindowByPosition,
                     ParentAnchor::TopLeft,
                     ChildAnchor::TopLeft,

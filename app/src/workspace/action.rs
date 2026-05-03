@@ -307,6 +307,13 @@ pub enum WorkspaceAction {
         path: String,
         new_position: i32,
     },
+    /// Open or close the right-click context menu for a rail item.
+    /// `path` is the project path of the right-clicked rail item; the
+    /// Inbox row never dispatches this (no editable state).
+    ToggleRailContextMenu {
+        path: String,
+        position: Vector2F,
+    },
     MoveTabToProject {
         tab_id: i32,
         project_path: Option<String>,
@@ -923,6 +930,7 @@ impl WorkspaceAction {
             | OpenCLIAgentToolbarEditor
             | OpenHeaderToolbarEditor
             | ShowHeaderToolbarContextMenu { .. }
+            | ToggleRailContextMenu { .. }
             | Reauth
             | SignupAnonymousUser
             | LogOut
