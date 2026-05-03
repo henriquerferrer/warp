@@ -83,6 +83,40 @@ impl RailProjectsModel {
         self.pinned.len()
     }
 
+    pub fn pin(
+        &mut self,
+        path: String,
+        name: String,
+        color: String,
+        glyph: String,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self.pinned.contains_key(&path) {
+            // No-op; already pinned. UI shows a toast pointing to the existing entry.
+            return;
+        }
+        let rail_position = self.next_rail_position();
+        let project = RailProject {
+            path: path.clone(),
+            name,
+            color,
+            glyph,
+            rail_position,
+        };
+        self.emit_save(&project);
+        self.pinned.insert(path.clone(), project);
+        ctx.emit(RailProjectEvent::Pinned { path });
+    }
+
+    pub fn unpin(&mut self, path: &str, ctx: &mut ModelContext<Self>) {
+        if self.pinned.remove(path).is_some() {
+            self.emit_clear(path);
+            ctx.emit(RailProjectEvent::Unpinned {
+                path: path.to_string(),
+            });
+        }
+    }
+
     fn next_rail_position(&self) -> i32 {
         self.pinned
             .values()
