@@ -224,6 +224,10 @@ pub struct Project {
     pub path: String,
     pub added_ts: NaiveDateTime,
     pub last_opened_ts: Option<NaiveDateTime>,
+    pub name: Option<String>,
+    pub color: Option<String>,
+    pub glyph: Option<String>,
+    pub rail_position: Option<i32>,
 }
 
 impl Project {
