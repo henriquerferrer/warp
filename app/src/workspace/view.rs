@@ -1077,6 +1077,45 @@ impl Workspace {
         self.active_project_path.as_deref()
     }
 
+    /// Returns `(storage_index, &TabData)` pairs for tabs visible under the
+    /// active project. Used by the top tab bar to render only tabs belonging
+    /// to the currently selected rail project; tabs in other projects stay
+    /// in `self.tabs` (their processes keep running) but are hidden.
+    pub fn visible_tabs(&self) -> Vec<(usize, &TabData)> {
+        let active = self.active_project_path.as_deref();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.is_visible_in(active))
+            .collect()
+    }
+
+    /// Convert a visible-position index (as rendered by the top tab bar) to
+    /// the underlying storage index in `self.tabs`. Returns `None` if
+    /// `visible_index` is out of range for the active project.
+    pub fn visible_to_storage_index(&self, visible_index: usize) -> Option<usize> {
+        self.visible_tabs().get(visible_index).map(|(idx, _)| *idx)
+    }
+
+    /// Convert a storage index to its visible-position index in the current
+    /// active project. Returns `None` if the tab at `storage_index` doesn't
+    /// belong to the active project (i.e. it's hidden from the top bar).
+    pub fn storage_to_visible_index(&self, storage_index: usize) -> Option<usize> {
+        let active = self.active_project_path.as_deref();
+        let tab = self.tabs.get(storage_index)?;
+        if !tab.is_visible_in(active) {
+            return None;
+        }
+        // Count how many visible tabs precede (and include) this one, then
+        // subtract 1 to convert from count to 0-based index.
+        self.tabs
+            .iter()
+            .take(storage_index + 1)
+            .filter(|t| t.is_visible_in(active))
+            .count()
+            .checked_sub(1)
+    }
+
     /// Rail-local transient drag state (Task D4). Read by the rail renderer
     /// to set up `Draggable` callbacks and to drive the drop-indicator
     /// highlight; not touched by any other surface.
@@ -10411,10 +10450,23 @@ impl Workspace {
 
     pub fn activate_prev_tab(&mut self, ctx: &mut ViewContext<Self>) {
         let index = if self.vertical_tabs_panel.search_query.is_empty() {
-            if self.active_tab_index > 0 {
-                self.active_tab_index - 1
-            } else {
-                self.tabs.len() - 1
+            // Walk through *visible* tabs only (top tab bar is filtered by
+            // active project). Tabs in other projects keep running but are
+            // skipped by Cmd+Shift+[.
+            let visible: Vec<usize> = self
+                .visible_tabs()
+                .into_iter()
+                .map(|(idx, _)| idx)
+                .collect();
+            if visible.is_empty() {
+                return;
+            }
+            match visible.iter().position(|&i| i == self.active_tab_index) {
+                Some(pos) => {
+                    let prev_pos = (pos + visible.len() - 1) % visible.len();
+                    visible[prev_pos]
+                }
+                None => visible[visible.len() - 1],
             }
         } else {
             let matching = self.vertical_tabs_panel.matching_tab_indices(
@@ -10435,10 +10487,23 @@ impl Workspace {
 
     pub fn activate_next_tab(&mut self, ctx: &mut ViewContext<Self>) {
         let index = if self.vertical_tabs_panel.search_query.is_empty() {
-            if self.active_tab_index + 1 < self.tabs.len() {
-                self.active_tab_index + 1
-            } else {
-                0
+            // Walk through *visible* tabs only (top tab bar is filtered by
+            // active project). Tabs in other projects keep running but are
+            // skipped by Cmd+Shift+].
+            let visible: Vec<usize> = self
+                .visible_tabs()
+                .into_iter()
+                .map(|(idx, _)| idx)
+                .collect();
+            if visible.is_empty() {
+                return;
+            }
+            match visible.iter().position(|&i| i == self.active_tab_index) {
+                Some(pos) => {
+                    let next_pos = (pos + 1) % visible.len();
+                    visible[next_pos]
+                }
+                None => visible[0],
             }
         } else {
             let matching = self.vertical_tabs_panel.matching_tab_indices(
@@ -10457,9 +10522,16 @@ impl Workspace {
     }
 
     pub fn activate_last_tab(&mut self, ctx: &mut ViewContext<Self>) {
-        if self.tabs.len() > 1 {
-            let target_index = self.tabs.len() - 1;
-            self.activate_tab(target_index, ctx);
+        // Cmd+9: last *visible* tab in the top bar.
+        let visible: Vec<usize> = self
+            .visible_tabs()
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .collect();
+        if visible.len() > 1 {
+            if let Some(&target_index) = visible.last() {
+                self.activate_tab(target_index, ctx);
+            }
         }
     }
 
@@ -12238,12 +12310,25 @@ impl Workspace {
     /// Will determine if the dragged tab needs to be swapped with another tab in the list and
     /// perform the swap, making sure to maintain the active tab if necessary
     fn on_tab_drag(&mut self, current_index: usize, position: RectF, ctx: &mut ViewContext<Self>) {
-        let new_index = if FeatureFlag::VerticalTabs.is_enabled()
-            && *TabSettings::as_ref(ctx).use_vertical_tabs
-        {
+        let vertical_tabs_active = FeatureFlag::VerticalTabs.is_enabled()
+            && *TabSettings::as_ref(ctx).use_vertical_tabs;
+        // For the top tab bar (filtered by active project), drag-to-reorder
+        // should hop over hidden tabs from other projects. For the vertical
+        // tabs panel (Phase F territory), keep raw storage-neighbor behavior.
+        let visible_neighbors = if vertical_tabs_active {
+            None
+        } else {
+            Some(
+                self.visible_tabs()
+                    .into_iter()
+                    .map(|(idx, _)| idx)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let new_index = if vertical_tabs_active {
             self.calculate_updated_tab_index_vertical(current_index, position, ctx)
         } else {
-            self.calculate_updated_tab_index(current_index, position, ctx)
+            self.calculate_updated_tab_index(current_index, position, visible_neighbors, ctx)
         };
 
         if new_index != current_index {
@@ -12274,29 +12359,57 @@ impl Workspace {
         &self,
         current_index: usize,
         drag_position: RectF,
+        visible_neighbors: Option<Vec<usize>>,
         ctx: &mut ViewContext<Self>,
     ) -> usize {
         let midpoint_drag_x = (drag_position.min_x() + drag_position.max_x()) / 2.;
 
-        let maybe_left_tab = if current_index > 0 {
-            ctx.element_position_by_id(tab_position_id(current_index - 1))
-        } else {
-            None
+        // When the top bar is filtered by project, "neighbor" means the
+        // previous/next *visible* tab, not the storage-adjacent tab. Hidden
+        // tabs from other projects don't have rendered positions and must
+        // be skipped over so drag-reorder feels right inside the visible bar.
+        let (left_neighbor_index, right_neighbor_index) = match visible_neighbors {
+            Some(visible) => {
+                let pos = visible.iter().position(|&i| i == current_index);
+                let left =
+                    pos.and_then(|p| if p > 0 { Some(visible[p - 1]) } else { None });
+                let right = pos.and_then(|p| {
+                    if p + 1 < visible.len() {
+                        Some(visible[p + 1])
+                    } else {
+                        None
+                    }
+                });
+                (left, right)
+            }
+            None => {
+                let left = if current_index > 0 {
+                    Some(current_index - 1)
+                } else {
+                    None
+                };
+                let right = if current_index + 1 < self.tabs.len() {
+                    Some(current_index + 1)
+                } else {
+                    None
+                };
+                (left, right)
+            }
         };
-        if let Some(tab_position) = maybe_left_tab {
+
+        let maybe_left_tab =
+            left_neighbor_index.and_then(|idx| ctx.element_position_by_id(tab_position_id(idx)));
+        if let (Some(left_idx), Some(tab_position)) = (left_neighbor_index, maybe_left_tab) {
             if midpoint_drag_x < tab_position.max_x() {
-                return current_index - 1;
+                return left_idx;
             }
         }
 
-        let maybe_right_tab = if current_index < self.tabs.len() - 1 {
-            ctx.element_position_by_id(tab_position_id(current_index + 1))
-        } else {
-            None
-        };
-        if let Some(tab_position) = maybe_right_tab {
+        let maybe_right_tab =
+            right_neighbor_index.and_then(|idx| ctx.element_position_by_id(tab_position_id(idx)));
+        if let (Some(right_idx), Some(tab_position)) = (right_neighbor_index, maybe_right_tab) {
             if midpoint_drag_x > tab_position.min_x() {
-                return current_index + 1;
+                return right_idx;
             }
         }
 
@@ -12342,15 +12455,30 @@ impl Workspace {
         current_index
     }
 
-    // Move tab, given tab index, left or right
+    // Move tab, given tab storage index, left or right.
+    //
+    // With the projects rail, "left/right neighbor" means the previous/next
+    // *visible* tab in the top bar (i.e. the previous/next tab whose
+    // `project_path` matches the active project), not the previous/next tab
+    // in the full storage vec. Tabs from other projects are skipped over
+    // without being disturbed.
     fn move_tab(&mut self, index: usize, direction: TabMovement, ctx: &mut ViewContext<Self>) {
-        let tabs_len = self.tabs.len();
+        let visible: Vec<usize> = self
+            .visible_tabs()
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .collect();
+        let Some(visible_pos) = visible.iter().position(|&i| i == index) else {
+            // The source tab isn't in the active project — nothing to do.
+            // (Should not happen since the move action is dispatched from a
+            // tab rendered in the active-project bar.)
+            return;
+        };
         let new_index = match direction {
-            TabMovement::Left if index > 0 => index - 1,
-            TabMovement::Right if index < tabs_len - 1 => index + 1,
+            TabMovement::Left if visible_pos > 0 => visible[visible_pos - 1],
+            TabMovement::Right if visible_pos + 1 < visible.len() => visible[visible_pos + 1],
             _ => return,
         };
-        // Don't need to worry about negative numbers because that case is covered above
         self.tabs.swap(index, new_index);
 
         if index == self.active_tab_index {
@@ -17564,33 +17692,47 @@ impl Workspace {
                 Some(self.active_tab_index)
             };
 
+            // Render only tabs visible in the active project. Storage indices
+            // are kept stable so click handlers, drop targets, and the active
+            // tab highlight all continue to use storage-space indices; the
+            // visible count is what feeds TabBarState (e.g. close-button
+            // suppression when only one tab remains).
+            let visible: Vec<usize> =
+                self.visible_tabs().into_iter().map(|(idx, _)| idx).collect();
+
             let tab_bar_state = TabBarState {
-                tab_count: self.tabs.len(),
+                tab_count: visible.len(),
                 active_tab_index,
                 is_any_tab_renaming: self.current_workspace_state.is_tab_being_renamed(),
                 is_any_tab_dragging: self.current_workspace_state.is_tab_being_dragged,
                 hover_fixed_width,
+                last_visible_tab_index: visible.last().copied(),
             };
-
-            for i in 0..self.tabs.len() {
+            for &storage_idx in &visible {
                 // If we are hovered between two tabs, show the drop hover indicator
                 if self.hovered_tab_index.as_ref().is_some_and(
                     |hovered_index| match hovered_index {
-                        TabBarHoverIndex::BeforeTab(idx) => i == *idx,
+                        TabBarHoverIndex::BeforeTab(idx) => storage_idx == *idx,
                         TabBarHoverIndex::OverTab(_) => false,
                     },
                 ) {
                     tab_bar.add_child(self.render_tab_hover_indicator(appearance));
                 }
-                tab_bar.add_child(self.render_tab_in_tab_bar(i, tab_bar_state, ctx));
+                tab_bar.add_child(self.render_tab_in_tab_bar(storage_idx, tab_bar_state, ctx));
             }
 
-            // Fencepost problem - add the indicator at the end if needed
+            // Fencepost problem - add the indicator at the end if needed.
+            // Trailing hover comes from `AfterTabIndex(self.tabs.len())` on
+            // the outer drop target (still indexed in storage space), or from
+            // hovering past the last visible tab (BeforeTab(last_storage_idx + 1)).
+            let trailing_threshold = visible.last().map(|i| i + 1).unwrap_or(0);
             if self
                 .hovered_tab_index
                 .as_ref()
                 .is_some_and(|hovered_index| match hovered_index {
-                    TabBarHoverIndex::BeforeTab(idx) => self.tabs.len() == *idx,
+                    TabBarHoverIndex::BeforeTab(idx) => {
+                        self.tabs.len() == *idx || trailing_threshold == *idx
+                    }
                     TabBarHoverIndex::OverTab(_) => false,
                 })
             {
@@ -20294,7 +20436,14 @@ impl TypedActionView for Workspace {
 
         match action {
             ActivateTab(index) => self.activate_tab(*index, ctx),
-            ActivateTabByNumber(num) => self.activate_tab(num.saturating_sub(1), ctx),
+            ActivateTabByNumber(num) => {
+                // Cmd+1..9 addresses the Nth *visible* tab in the top bar
+                // (1-based); translate to storage index since `activate_tab`
+                // takes a storage index.
+                if let Some(storage_idx) = self.visible_to_storage_index(num.saturating_sub(1)) {
+                    self.activate_tab(storage_idx, ctx);
+                }
+            }
             ActivatePrevTab => self.activate_prev_tab(ctx),
             OpenLaunchConfigSaveModal => self.open_launch_config_save_modal(ctx),
             ActivateNextTab => self.activate_next_tab(ctx),
