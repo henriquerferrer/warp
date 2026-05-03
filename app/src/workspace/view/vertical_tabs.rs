@@ -1593,11 +1593,13 @@ fn render_groups(
     };
     let uses_outer_group_container = uses_outer_group_container(display_granularity);
     let query = state.search_query.as_str();
+    let active_project = workspace.active_project_path();
     let visible_tabs: Vec<(usize, Option<Vec<PaneId>>)> = if query.is_empty() {
         workspace
             .tabs
             .iter()
             .enumerate()
+            .filter(|(_, tab)| tab.is_visible_in(active_project))
             .map(|(tab_index, _)| (tab_index, None))
             .collect()
     } else {
@@ -1606,6 +1608,7 @@ fn render_groups(
             .tabs
             .iter()
             .enumerate()
+            .filter(|(_, tab)| tab.is_visible_in(active_project))
             .filter_map(|(tab_index, tab)| {
                 let pane_group = tab.pane_group.as_ref(app);
                 let visible_pane_ids = pane_group.visible_pane_ids();
