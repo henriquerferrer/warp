@@ -1090,6 +1090,14 @@ impl Workspace {
             .collect()
     }
 
+    /// Number of tabs belonging to the given project (None = Inbox).
+    pub fn tab_count_for_project(&self, project_path: Option<&str>) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| t.project_path() == project_path)
+            .count()
+    }
+
     /// Convert a visible-position index (as rendered by the top tab bar) to
     /// the underlying storage index in `self.tabs`. Returns `None` if
     /// `visible_index` is out of range for the active project.

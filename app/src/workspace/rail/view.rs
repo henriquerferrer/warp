@@ -17,14 +17,15 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use pathfinder_color::ColorU;
-use pathfinder_geometry::vector::Vector2F;
+use pathfinder_geometry::vector::{vec2f, Vector2F};
 use warp_core::ui::color::hex_color::coloru_from_hex_string;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{Fill as ThemeFill, WarpTheme};
 use warpui::elements::{
-    AcceptedByDropTarget, Border, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
-    DragAxis, Draggable, DraggableState, DropTarget, DropTargetData, Element, Empty, Flex,
-    Hoverable, MainAxisSize, MouseStateHandle, Padding, ParentElement, Radius, Stack, Text,
+    AcceptedByDropTarget, Border, ChildAnchor, ConstrainedBox, Container, CornerRadius,
+    CrossAxisAlignment, DragAxis, Draggable, DraggableState, DropTarget, DropTargetData, Element,
+    Empty, Flex, Hoverable, MainAxisSize, MouseStateHandle, Padding, ParentAnchor, ParentElement,
+    Radius, Stack, Text,
 };
 use warpui::platform::Cursor;
 use warpui::prelude::Align;
@@ -179,9 +180,11 @@ pub fn render_rail(workspace: &Workspace, app: &AppContext) -> Box<dyn Element> 
     // state. Clicking dispatches SwitchActiveProject { project_path: None }.
     // Inbox is NOT a drag source and NOT a drop target (Task D4): items
     // can't be reordered above the Inbox row.
+    let inbox_count = workspace.tab_count_for_project(None);
     column = column.with_child(render_rail_item(
         RailItemKind::Inbox,
         active.is_none(),
+        inbox_count,
         rail_state,
         appearance,
         theme,
@@ -200,9 +203,11 @@ pub fn render_rail(workspace: &Workspace, app: &AppContext) -> Box<dyn Element> 
 
     for (i, project) in pinned.into_iter().enumerate() {
         let is_active = active == Some(project.path.as_str());
+        let count = workspace.tab_count_for_project(Some(project.path.as_str()));
         column = column.with_child(render_rail_item(
             RailItemKind::Project(project),
             is_active,
+            count,
             rail_state,
             appearance,
             theme,
@@ -251,13 +256,14 @@ enum RailItemKind {
 fn render_rail_item(
     kind: RailItemKind,
     is_active: bool,
+    tab_count: usize,
     rail_state: &RailViewState,
     appearance: &Appearance,
     theme: &WarpTheme,
 ) -> Box<dyn Element> {
     // `right_click_path` is `Some(path)` for project rows and `None` for
     // Inbox; Inbox has no editable state, so no context menu (Task D3).
-    let (glyph, color, action, project_path) = match &kind {
+    let (glyph, color, action, project_path, tooltip_name) = match &kind {
         RailItemKind::Inbox => (
             // ASCII fallback: Unicode Inbox/tray glyphs aren't reliably
             // present in the bundled UI font. A solid square reads as a
@@ -266,6 +272,7 @@ fn render_rail_item(
             RAIL_INBOX_COLOR,
             WorkspaceAction::SwitchActiveProject { project_path: None },
             None,
+            "Inbox".to_string(),
         ),
         RailItemKind::Project(project) => {
             let color = parse_project_color(&project.color);
@@ -285,8 +292,18 @@ fn render_rail_item(
                     project_path: Some(project.path.clone()),
                 },
                 Some(project.path.clone()),
+                project.name.clone(),
             )
         }
+    };
+
+    // Tooltip text shown on hover: "<name> (<N> tab[s])". Mirrors the inline
+    // single-line style used by other rail-adjacent tooltips (e.g. the
+    // vertical-tabs settings button).
+    let tooltip_label = if tab_count == 1 {
+        format!("{tooltip_name} (1 tab)")
+    } else {
+        format!("{tooltip_name} ({tab_count} tabs)")
     };
 
     let font_family = appearance.ui_font_family();
@@ -364,6 +381,20 @@ fn render_rail_item(
     }
 
     let tile = tile_builder.finish();
+
+    // Attach a hover tooltip showing the project name and tab count. Uses a
+    // dedicated `MouseStateHandle` so it doesn't interfere with the tile's own
+    // hover-style state — the `ui_builder` helper wraps the tile in its own
+    // `Hoverable` and stacks the tooltip on top when hovered. Rendered as an
+    // overlay so it's not clipped by the rail's narrow width.
+    let tile = appearance.ui_builder().overlay_tool_tip_on_element(
+        tooltip_label,
+        MouseStateHandle::default(),
+        tile,
+        ParentAnchor::MiddleRight,
+        ChildAnchor::MiddleLeft,
+        vec2f(6., 0.),
+    );
 
     let row = if is_active {
         // Compose the accent bar + tile in a Stack so the bar overlays at
