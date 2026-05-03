@@ -107,12 +107,16 @@ impl RailProjectsModel {
         };
         self.emit_save(&project);
         self.pinned.insert(path.clone(), project);
+        telemetry::emit(telemetry::RailTelemetryEvent::ProjectPinned { path: path.clone() });
         ctx.emit(RailProjectEvent::Pinned { path });
     }
 
     pub fn unpin(&mut self, path: &str, ctx: &mut ModelContext<Self>) {
         if self.pinned.remove(path).is_some() {
             self.emit_clear(path);
+            telemetry::emit(telemetry::RailTelemetryEvent::ProjectUnpinned {
+                path: path.to_string(),
+            });
             ctx.emit(RailProjectEvent::Unpinned {
                 path: path.to_string(),
             });
@@ -124,6 +128,9 @@ impl RailProjectsModel {
             p.name = new_name;
             let snapshot = p.clone();
             self.emit_save(&snapshot);
+            telemetry::emit(telemetry::RailTelemetryEvent::ProjectRenamed {
+                path: path.to_string(),
+            });
             ctx.emit(RailProjectEvent::Updated {
                 path: path.to_string(),
             });
@@ -135,6 +142,9 @@ impl RailProjectsModel {
             p.color = new_color;
             let snapshot = p.clone();
             self.emit_save(&snapshot);
+            telemetry::emit(telemetry::RailTelemetryEvent::ProjectRecolored {
+                path: path.to_string(),
+            });
             ctx.emit(RailProjectEvent::Updated {
                 path: path.to_string(),
             });
@@ -146,6 +156,13 @@ impl RailProjectsModel {
             p.glyph = new_glyph;
             let snapshot = p.clone();
             self.emit_save(&snapshot);
+            // Glyph changes ride the same `ProjectRecolored` family of cosmetic
+            // mutations from a metrics standpoint. The current event surface
+            // doesn't carve out a separate "glyph changed" variant; reuse
+            // `ProjectRecolored` here to avoid a one-off variant just for this.
+            telemetry::emit(telemetry::RailTelemetryEvent::ProjectRecolored {
+                path: path.to_string(),
+            });
             ctx.emit(RailProjectEvent::Updated {
                 path: path.to_string(),
             });
@@ -179,6 +196,9 @@ impl RailProjectsModel {
             self.emit_save(&snapshot);
         }
 
+        telemetry::emit(telemetry::RailTelemetryEvent::ProjectReordered {
+            path: path.to_string(),
+        });
         ctx.emit(RailProjectEvent::Reordered);
     }
 

@@ -20255,6 +20255,7 @@ impl Workspace {
     fn switch_active_project(
         &mut self,
         new_path: Option<String>,
+        source: crate::workspace::rail::telemetry::SwitchSource,
         ctx: &mut ViewContext<Self>,
     ) {
         if self.active_project_path == new_path {
@@ -20277,10 +20278,12 @@ impl Workspace {
             }
         }
 
-        log::info!(
-            "switched active project: {:?} -> {:?}",
-            from,
-            new_path
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::ProjectSwitched {
+                from,
+                to: new_path.clone(),
+                source,
+            },
         );
 
         // E3: restore the last-focused tab for the project we just switched to.
@@ -20310,7 +20313,11 @@ impl Workspace {
         let new_idx =
             ((current_idx as i32 + delta).rem_euclid(pinned.len() as i32)) as usize;
         if let Some(target) = pinned.get(new_idx) {
-            self.switch_active_project(target.clone(), ctx);
+            self.switch_active_project(
+                target.clone(),
+                crate::workspace::rail::telemetry::SwitchSource::Keystroke,
+                ctx,
+            );
         }
     }
 
@@ -20442,6 +20449,18 @@ impl Workspace {
             return;
         };
         tab.set_project_path(project_path);
+        // The action only fires from the move-suggestion toast's "Move" button
+        // today, so this represents the user accepting the suggestion. If
+        // future surfaces (e.g. a context menu) dispatch `MoveTabToProject`
+        // directly, we'll need a separate emit point with `Manual` semantics.
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::MoveSuggestionAccepted,
+        );
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::TabAssignedToProject {
+                source: crate::workspace::rail::telemetry::AssignmentSource::Manual,
+            },
+        );
         ctx.notify();
         // Persistence is handled by the snapshot path: `MoveTabToProject`
         // already returns true from `should_save_app_state_on_action`, which
@@ -20455,7 +20474,9 @@ impl Workspace {
         // when checking suppressions in `handle_pane_cwd_change`.
         self.move_suggestion_suppressions
             .insert((tab_id, String::new()));
-        log::info!("rail: suppressed move suggestions for tab {tab_id:?}");
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::MoveSuggestionDismissed,
+        );
     }
 
     /// Phase G: respond to a pane's working directory changing. When the new
@@ -20557,8 +20578,12 @@ impl Workspace {
             stack.add_ephemeral_toast(toast, window_id, ctx);
         });
 
-        // Telemetry placeholder — Phase I will wire the real event.
-        log::info!("rail: showed move suggestion for tab {tab_id:?} -> {target_path}");
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::MoveSuggestionShown {
+                tab_id: tab_id_payload,
+                target_project_path: target_path,
+            },
+        );
     }
 }
 
@@ -22584,12 +22609,24 @@ impl TypedActionView for Workspace {
                 self.sync_window_button_visibility(ctx);
             }
             SwitchActiveProject { project_path } => {
-                self.switch_active_project(project_path.clone(), ctx);
+                // `SwitchActiveProject` is only dispatched from the rail's
+                // click handler today, so attribute it to a click. Keybindings
+                // route through `SwitchActiveProjectByRailPosition` /
+                // `NextProject` / `PrevProject` below.
+                self.switch_active_project(
+                    project_path.clone(),
+                    crate::workspace::rail::telemetry::SwitchSource::Click,
+                    ctx,
+                );
             }
             SwitchActiveProjectByRailPosition(n) => {
                 let pinned = RailProjectsModel::as_ref(ctx).pinned_projects();
                 let target = pinned.get(n.saturating_sub(1)).map(|p| p.path.clone());
-                self.switch_active_project(target, ctx);
+                self.switch_active_project(
+                    target,
+                    crate::workspace::rail::telemetry::SwitchSource::Keystroke,
+                    ctx,
+                );
             }
             NextProject => {
                 self.cycle_active_project(1, ctx);
