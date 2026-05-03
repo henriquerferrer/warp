@@ -15,7 +15,7 @@ use std::{
 
 use ai::project_context::model::ProjectRulePath;
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use diesel::{
     connection::{DefaultLoadingMode, SimpleConnection},
     result::Error,
@@ -600,6 +600,17 @@ fn handle_model_event(event: ModelEvent, connection: &mut SqliteConnection) -> a
         }
         ModelEvent::UpsertProject { project } => {
             save_project(connection, project).context("error upserting project")
+        }
+        ModelEvent::SaveProjectHistory { path, added_ts, last_opened_ts } => {
+            save_project_history(connection, path, added_ts, last_opened_ts)
+                .context("error saving project history")
+        }
+        ModelEvent::SaveProjectRail { path, name, color, glyph, rail_position } => {
+            save_project_rail(connection, path, name, color, glyph, rail_position)
+                .context("error saving project rail")
+        }
+        ModelEvent::ClearProjectRail { path } => {
+            clear_project_rail(connection, &path).context("error clearing project rail")
         }
         ModelEvent::DeleteProject { path } => {
             delete_project(connection, &path).context("error deleting project")
@@ -1493,6 +1504,81 @@ fn save_project(conn: &mut SqliteConnection, project: Project) -> Result<()> {
         .on_conflict(path)
         .do_update()
         .set(&project)
+        .execute(conn)?;
+
+    Ok(())
+}
+
+fn save_project_history(
+    conn: &mut SqliteConnection,
+    project_path: String,
+    new_added_ts: NaiveDateTime,
+    new_last_opened_ts: Option<NaiveDateTime>,
+) -> Result<()> {
+    use schema::projects::dsl::*;
+
+    diesel::insert_into(projects)
+        .values((
+            path.eq(&project_path),
+            added_ts.eq(new_added_ts),
+            last_opened_ts.eq(new_last_opened_ts),
+        ))
+        .on_conflict(path)
+        .do_update()
+        .set((
+            added_ts.eq(new_added_ts),
+            last_opened_ts.eq(new_last_opened_ts),
+        ))
+        .execute(conn)?;
+
+    Ok(())
+}
+
+fn save_project_rail(
+    conn: &mut SqliteConnection,
+    project_path: String,
+    new_name: String,
+    new_color: String,
+    new_glyph: String,
+    new_rail_position: i32,
+) -> Result<()> {
+    use schema::projects::dsl::*;
+
+    let now = chrono::Utc::now().naive_utc();
+
+    diesel::insert_into(projects)
+        .values((
+            path.eq(&project_path),
+            added_ts.eq(now),
+            last_opened_ts.eq(Some(now)),
+            name.eq(&new_name),
+            color.eq(&new_color),
+            glyph.eq(&new_glyph),
+            rail_position.eq(new_rail_position),
+        ))
+        .on_conflict(path)
+        .do_update()
+        .set((
+            name.eq(&new_name),
+            color.eq(&new_color),
+            glyph.eq(&new_glyph),
+            rail_position.eq(new_rail_position),
+        ))
+        .execute(conn)?;
+
+    Ok(())
+}
+
+fn clear_project_rail(conn: &mut SqliteConnection, project_path: &str) -> Result<()> {
+    use schema::projects::dsl::*;
+
+    diesel::update(projects.filter(path.eq(project_path)))
+        .set((
+            name.eq::<Option<String>>(None),
+            color.eq::<Option<String>>(None),
+            glyph.eq::<Option<String>>(None),
+            rail_position.eq::<Option<i32>>(None),
+        ))
         .execute(conn)?;
 
     Ok(())
