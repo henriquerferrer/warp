@@ -95,6 +95,18 @@ impl VerticalTabsPaneContextMenuTarget {
     }
 }
 
+/// Snapshot of an existing pinned project, used to pre-populate the pin
+/// dialog when it is opened from a rail item's right-click menu (Rename /
+/// Change color / Change glyph). `path` is read-only in the dialog when
+/// editing — only `name`, `color`, and `glyph` can be changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailProjectEdit {
+    pub path: String,
+    pub name: String,
+    pub color: String,
+    pub glyph: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkspaceAction {
     ActivateTab(usize),
@@ -314,6 +326,18 @@ pub enum WorkspaceAction {
         path: String,
         position: Vector2F,
     },
+    /// Open the "Pin a project" dialog launched from the rail's `+` button.
+    /// Carries an optional existing-project payload so the rail's right-click
+    /// menu can route Rename/Change color/Change glyph through the same
+    /// dialog with prefilled fields. When `existing` is `None`, the dialog
+    /// opens in "Pin new" mode with an empty path field.
+    OpenPinProjectDialog {
+        existing: Option<RailProjectEdit>,
+    },
+    /// Internal: workspace dispatches this from the dialog's "Choose folder"
+    /// button so it can show the OS folder picker without leaking
+    /// `ctx.open_file_picker` access through the dialog view itself.
+    OpenPinProjectDirectoryPicker,
     MoveTabToProject {
         tab_id: i32,
         project_path: Option<String>,
@@ -931,6 +955,8 @@ impl WorkspaceAction {
             | OpenHeaderToolbarEditor
             | ShowHeaderToolbarContextMenu { .. }
             | ToggleRailContextMenu { .. }
+            | OpenPinProjectDialog { .. }
+            | OpenPinProjectDirectoryPicker
             | Reauth
             | SignupAnonymousUser
             | LogOut

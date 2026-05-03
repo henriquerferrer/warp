@@ -508,32 +508,45 @@ fn render_drop_target_gap(
     DropTarget::new(sized, RailDropTargetData { insertion_index }).finish()
 }
 
-/// Render the trailing `+` button. No-op in D1; D5 will wire it to open the
-/// pin dialog. Drawn as a slightly-smaller square with a translucent border.
+/// Render the trailing `+` button. Clicking it dispatches
+/// `WorkspaceAction::OpenPinProjectDialog { existing: None }` (Task D5),
+/// which opens the "Pin a project" dialog in pin-new mode. Drawn as a
+/// slightly-smaller square with a translucent border that brightens on hover.
 fn render_plus_button(appearance: &Appearance, theme: &WarpTheme) -> Box<dyn Element> {
     let border_fill = internal_colors::fg_overlay_3(theme);
-    let glyph_color = with_alpha_pct(theme.main_text_color(theme.background()).into(), 70);
-    let plus = Text::new_inline(
-        "+".to_string(),
-        appearance.ui_font_family(),
-        RAIL_GLYPH_FONT_SIZE,
-    )
-    .with_color(glyph_color)
+    let main_text = theme.main_text_color(theme.background());
+    let font_family = appearance.ui_font_family();
+
+    let mouse_state = MouseStateHandle::default();
+    let tile = Hoverable::new(mouse_state, move |hover| {
+        // Glyph is full-strength on hover; otherwise muted to ~70% so the
+        // button reads as a passive affordance like the rail tiles.
+        let glyph_color = if hover.is_hovered() {
+            main_text.into()
+        } else {
+            with_alpha_pct(main_text.into(), 70)
+        };
+        let plus = Text::new_inline("+".to_string(), font_family, RAIL_GLYPH_FONT_SIZE)
+            .with_color(glyph_color)
+            .finish();
+        let inner = ConstrainedBox::new(Align::new(plus).finish())
+            .with_width(RAIL_ITEM_SIZE - 4.)
+            .with_height(RAIL_ITEM_SIZE - 4.)
+            .finish();
+        Container::new(inner)
+            .with_border(Border::all(1.).with_border_fill(border_fill))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(RAIL_ITEM_RADIUS)))
+            .finish()
+    })
+    .on_click(|ctx, _, _| {
+        ctx.dispatch_typed_action(WorkspaceAction::OpenPinProjectDialog { existing: None });
+    })
+    .with_cursor(Cursor::PointingHand)
     .finish();
-
-    let inner = warpui::elements::ConstrainedBox::new(Align::new(plus).finish())
-        .with_width(RAIL_ITEM_SIZE - 4.)
-        .with_height(RAIL_ITEM_SIZE - 4.)
-        .finish();
-
-    let tile = Container::new(inner)
-        .with_border(Border::all(1.).with_border_fill(border_fill))
-        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(RAIL_ITEM_RADIUS)))
-        .finish();
 
     // Match the inactive-row padding so the `+` sits visually in the same
     // column as the tiles above it.
-    let spacer = warpui::elements::ConstrainedBox::new(Empty::new().finish())
+    let spacer = ConstrainedBox::new(Empty::new().finish())
         .with_width(RAIL_ACCENT_BAR_WIDTH)
         .with_height(RAIL_ACCENT_BAR_HEIGHT)
         .finish();
@@ -544,9 +557,6 @@ fn render_plus_button(appearance: &Appearance, theme: &WarpTheme) -> Box<dyn Ele
         .with_child(tile)
         .finish();
 
-    // Wrap in a Stack for forward-compat: D5 will replace this with a
-    // Hoverable + on_click that opens the pin dialog. Until then it is
-    // a no-op decorative element.
     Stack::new().with_child(row).finish()
 }
 

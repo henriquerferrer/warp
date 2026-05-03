@@ -94,6 +94,9 @@ use crate::ui_components::red_notification_dot::RedNotificationDot;
 #[cfg(feature = "local_fs")]
 use crate::util::file::external_editor::settings::OpenConversationPreference;
 use crate::workspace::bonus_grant_notification_model::BonusGrantNotificationEvent;
+use crate::workspace::rail::pin_dialog::{
+    PinProjectDialog, PinProjectDialogEvent, PIN_DIALOG_HEIGHT, PIN_DIALOG_WIDTH,
+};
 use crate::workspace::rail::RailProjectsModel;
 use crate::workspace::toast_stack::ToastStack;
 use crate::workspace::view::global_search::view::GlobalSearchEntryFocus;
@@ -415,7 +418,7 @@ use crate::editor::{
 use crate::persistence::ModelEvent;
 
 use super::action::{
-    InitContent, RestoreConversationLayout, TabContextMenuAnchor,
+    InitContent, RailProjectEdit, RestoreConversationLayout, TabContextMenuAnchor,
     VerticalTabsPaneContextMenuTarget, WorkspaceAction,
 };
 use super::close_session_confirmation_dialog::{
@@ -969,6 +972,10 @@ pub struct Workspace {
     /// the screen position of the click used to anchor the popup.
     rail_context_menu: ViewHandle<Menu<WorkspaceAction>>,
     show_rail_context_menu: Option<(String, Vector2F)>,
+    /// "Pin a project" dialog (Task D5). Opened from the rail's `+` button
+    /// for new pins, or from the rail's right-click menu (Rename / Change
+    /// color / Change glyph) with prefilled fields.
+    pin_project_dialog: ModalViewState<Modal<PinProjectDialog>>,
     theme_creator_modal: ViewHandle<ThemeCreatorModal>,
     theme_deletion_modal: ViewHandle<ThemeDeletionModal>,
     suggested_agent_mode_workflow_modal: ViewHandle<SuggestedAgentModeWorkflowModal>,
@@ -1924,6 +1931,45 @@ impl Workspace {
         ModalViewState::new(modal)
     }
 
+    /// Build the "Pin a project" dialog (Task D5). Modeled after
+    /// `build_new_worktree_modal`: a body view that renders its own header
+    /// wrapped in a `Modal` with no built-in title.
+    fn build_pin_project_dialog(
+        ctx: &mut ViewContext<Self>,
+    ) -> ModalViewState<Modal<PinProjectDialog>> {
+        let body = ctx.add_typed_action_view(PinProjectDialog::new);
+        ctx.subscribe_to_view(&body, |me, _, event, ctx| {
+            me.handle_pin_project_dialog_event(event, ctx);
+        });
+        let modal = ctx.add_typed_action_view(|ctx| {
+            Modal::new(None, body, ctx)
+                .with_modal_style(UiComponentStyles {
+                    width: Some(PIN_DIALOG_WIDTH),
+                    height: Some(PIN_DIALOG_HEIGHT),
+                    ..Default::default()
+                })
+                .with_body_style(UiComponentStyles {
+                    padding: Some(Coords {
+                        top: 0.,
+                        bottom: 0.,
+                        left: 0.,
+                        right: 0.,
+                    }),
+                    height: Some(PIN_DIALOG_HEIGHT),
+                    background: Some(ElementFill::None),
+                    ..Default::default()
+                })
+        });
+        ctx.subscribe_to_view(&modal, |me, _, event, ctx| {
+            // The Modal-level event is just `Close` (Esc handled at this
+            // level). Route to the same close path as the body's Close event.
+            match event {
+                ModalEvent::Close => me.close_pin_project_dialog(ctx),
+            }
+        });
+        ModalViewState::new(modal)
+    }
+
     fn build_remove_tab_config_confirmation_dialog(
         ctx: &mut ViewContext<Self>,
     ) -> ViewHandle<RemoveTabConfigConfirmationDialog> {
@@ -2702,6 +2748,7 @@ impl Workspace {
 
         let tab_config_params_modal = Self::build_tab_config_params_modal(ctx);
         let new_worktree_modal = Self::build_new_worktree_modal(ctx);
+        let pin_project_dialog = Self::build_pin_project_dialog(ctx);
 
         let session_config_modal = Self::build_session_config_modal(ctx);
 
@@ -3104,6 +3151,7 @@ impl Workspace {
             show_session_config_tab_config_chip: false,
             pending_session_config_tab_config_chip_tutorial: None,
             new_worktree_modal,
+            pin_project_dialog,
             close_session_confirmation_dialog,
             rewind_confirmation_dialog,
             delete_conversation_confirmation_dialog,
@@ -6635,33 +6683,37 @@ impl Workspace {
 
         let mut items = Vec::new();
 
-        // Rename — D3 stub: dispatches with the existing name (no-op rename)
-        // and a log warning. D5's pin dialog will host the inline editor.
+        // Rename / Change color / Change glyph — D5: route all three through
+        // the shared "Pin a project" dialog with the existing fields
+        // pre-populated. The dialog's path field is locked in edit mode and
+        // the confirm button submits whichever fields actually changed.
+        let edit_payload = RailProjectEdit {
+            path: project.path.clone(),
+            name: project.name.clone(),
+            color: project.color.clone(),
+            glyph: project.glyph.clone(),
+        };
+
         items.push(
             MenuItemFields::new("Rename")
-                .with_on_select_action(WorkspaceAction::RenameProject {
-                    path: path.clone(),
-                    new_name: project.name.clone(),
+                .with_on_select_action(WorkspaceAction::OpenPinProjectDialog {
+                    existing: Some(edit_payload.clone()),
                 })
                 .into_item(),
         );
 
-        // Change color — D3 stub: dispatches with the existing color.
         items.push(
             MenuItemFields::new("Change color")
-                .with_on_select_action(WorkspaceAction::RecolorProject {
-                    path: path.clone(),
-                    color: project.color.clone(),
+                .with_on_select_action(WorkspaceAction::OpenPinProjectDialog {
+                    existing: Some(edit_payload.clone()),
                 })
                 .into_item(),
         );
 
-        // Change glyph — D3 stub: dispatches with the existing glyph.
         items.push(
             MenuItemFields::new("Change glyph")
-                .with_on_select_action(WorkspaceAction::SetProjectGlyph {
-                    path: path.clone(),
-                    glyph: project.glyph.clone(),
+                .with_on_select_action(WorkspaceAction::OpenPinProjectDialog {
+                    existing: Some(edit_payload),
                 })
                 .into_item(),
         );
@@ -9299,6 +9351,122 @@ impl Workspace {
             });
         });
         ctx.notify();
+    }
+
+    /// Handle events emitted by the pin-project dialog body view (Task D5).
+    fn handle_pin_project_dialog_event(
+        &mut self,
+        event: &PinProjectDialogEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        match event {
+            PinProjectDialogEvent::Close => self.close_pin_project_dialog(ctx),
+            PinProjectDialogEvent::PickDirectory => {
+                ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenPinProjectDirectoryPicker);
+            }
+            PinProjectDialogEvent::Submit {
+                original_path,
+                path,
+                name,
+                color,
+                glyph,
+            } => {
+                self.close_pin_project_dialog(ctx);
+                if let Some(orig) = original_path {
+                    // Edit existing pinned project. Dispatch only the
+                    // mutators whose values actually changed so we don't
+                    // emit redundant `Updated` events.
+                    let current = RailProjectsModel::as_ref(ctx).get(orig).cloned();
+                    let path = orig.clone();
+                    if let Some(current) = current {
+                        if current.name != *name {
+                            self.handle_action(
+                                &WorkspaceAction::RenameProject {
+                                    path: path.clone(),
+                                    new_name: name.clone(),
+                                },
+                                ctx,
+                            );
+                        }
+                        if current.color != *color {
+                            self.handle_action(
+                                &WorkspaceAction::RecolorProject {
+                                    path: path.clone(),
+                                    color: color.clone(),
+                                },
+                                ctx,
+                            );
+                        }
+                        if current.glyph != *glyph {
+                            self.handle_action(
+                                &WorkspaceAction::SetProjectGlyph {
+                                    path,
+                                    glyph: glyph.clone(),
+                                },
+                                ctx,
+                            );
+                        }
+                    }
+                } else {
+                    self.handle_action(
+                        &WorkspaceAction::PinProject {
+                            path: path.clone(),
+                            name: name.clone(),
+                            color: color.clone(),
+                            glyph: glyph.clone(),
+                        },
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn close_pin_project_dialog(&mut self, ctx: &mut ViewContext<Self>) {
+        self.current_workspace_state.is_pin_project_dialog_open = false;
+        self.pin_project_dialog.close();
+        ctx.notify();
+    }
+
+    /// Open the pin-project dialog (Task D5). When `existing` is provided,
+    /// the dialog opens in edit mode with prefilled fields and a locked
+    /// path; otherwise it opens in "pin new" mode.
+    fn open_pin_project_dialog(
+        &mut self,
+        existing: Option<RailProjectEdit>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.pin_project_dialog.view.update(ctx, |modal, ctx| {
+            modal.body().update(ctx, |body, ctx| match existing {
+                Some(edit) => body.open_for_edit(edit, ctx),
+                None => body.open_for_pin_new(ctx),
+            });
+        });
+        self.pin_project_dialog.open();
+        self.current_workspace_state.is_pin_project_dialog_open = true;
+        ctx.notify();
+    }
+
+    /// Open the OS folder picker for the pin-project dialog. On success,
+    /// hands the picked path to the dialog body which auto-derives name and
+    /// glyph from the basename when those fields haven't been edited.
+    fn open_pin_project_directory_picker(&mut self, ctx: &mut ViewContext<Self>) {
+        let modal_view = self.pin_project_dialog.view.clone();
+        ctx.open_file_picker(
+            move |result, ctx| {
+                let Ok(paths) = result else { return };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let path_buf: PathBuf = path.into();
+                modal_view.update(ctx, |modal, ctx| {
+                    modal.body().update(ctx, |body, ctx| {
+                        body.on_directory_picked(path_buf, ctx);
+                    });
+                });
+            },
+            warpui::platform::FilePickerConfiguration::new().folders_only(),
+        );
     }
 
     /// Checks whether the tab config references the special-cased
@@ -22005,6 +22173,12 @@ impl TypedActionView for Workspace {
             ToggleRailContextMenu { path, position } => {
                 self.toggle_rail_context_menu(path.clone(), *position, ctx);
             }
+            OpenPinProjectDialog { existing } => {
+                self.open_pin_project_dialog(existing.clone(), ctx);
+            }
+            OpenPinProjectDirectoryPicker => {
+                self.open_pin_project_directory_picker(ctx);
+            }
             MoveTabToProject {
                 tab_id,
                 project_path,
@@ -22826,6 +23000,10 @@ impl View for Workspace {
 
         if self.new_worktree_modal.is_open() {
             stack.add_child(self.new_worktree_modal.render());
+        }
+
+        if self.pin_project_dialog.is_open() {
+            stack.add_child(self.pin_project_dialog.render());
         }
 
         if self.workflow_modal.as_ref(app).is_open() {
