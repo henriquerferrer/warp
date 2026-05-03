@@ -1038,11 +1038,22 @@ pub struct Workspace {
     tab_config_action_sidecar_item: Option<SidecarItemKind>,
     tab_config_action_sidecar_mouse_states: crate::tab_configs::action_sidecar::SidecarMouseStates,
     remove_tab_config_confirmation_dialog: ViewHandle<RemoveTabConfigConfirmationDialog>,
+    /// Path of the active project, or `None` for the global "Inbox" view. The rail
+    /// reads this to decide which item shows the active accent. Phase E will
+    /// actually filter the tab list by this value; D1 only renders.
+    active_project_path: Option<String>,
 }
 
 impl Workspace {
     pub fn is_drag_preview_workspace(&self) -> bool {
         self.is_drag_preview_workspace
+    }
+
+    /// Path of the active project, or `None` when the global "Inbox" view is
+    /// selected. Read by the projects rail to decide which item shows the
+    /// active accent.
+    pub fn active_project_path(&self) -> Option<&str> {
+        self.active_project_path.as_deref()
     }
 
     fn tab_rename_editor_font_size(ctx: &AppContext, appearance: &Appearance) -> f32 {
@@ -3166,6 +3177,7 @@ impl Workspace {
             tab_config_action_sidecar_mouse_states: Default::default(),
             remove_tab_config_confirmation_dialog:
                 Self::build_remove_tab_config_confirmation_dialog(ctx),
+            active_project_path: None,
         };
 
         ws.configure_new_workspace(workspace_setting, ctx);
@@ -18844,6 +18856,13 @@ impl Workspace {
     ) -> Box<dyn Element> {
         let mut panels_view = Flex::row();
         let mut prev_panel_added = false;
+
+        // Projects rail (Task D1): always sits to the LEFT of every other
+        // panel. Hidden alongside the vertical-tabs panels in simplified WASM
+        // views where the rail isn't useful.
+        if !hide_vertical_tabs {
+            panels_view.add_child(crate::workspace::rail::view::render_rail(self, app));
+        }
 
         // Config-driven vertical-tabs-era panels (left side).
         // Hidden for simplified WASM views (notebooks, shared sessions, etc.)

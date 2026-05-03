@@ -6,6 +6,7 @@ use warpui::{Entity, ModelContext, SingletonEntity};
 use crate::persistence::{model::Project, ModelEvent};
 
 pub mod telemetry;
+pub mod view;
 
 #[cfg(test)]
 mod tests;
