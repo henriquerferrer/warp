@@ -45,6 +45,7 @@ use crate::workspace::tab_settings::{
     TabSettings, VerticalTabsCompactSubtitle, VerticalTabsDisplayGranularity,
     VerticalTabsPrimaryInfo, VerticalTabsTabItemMode, VerticalTabsViewMode,
 };
+use crate::workspace::rail::RailProjectsModel;
 use crate::workspace::{
     PaneViewLocator, TabBarLocation, TabContextMenuAnchor, VerticalTabsPaneContextMenuTarget,
     VerticalTabsPaneDropTargetData, Workspace,
@@ -60,6 +61,7 @@ use warp_core::context_flag::ContextFlag;
 use warp_core::telemetry::TelemetryEvent as _;
 use warp_core::ui::color::blend::Blend;
 use warp_core::ui::color::coloru_with_opacity;
+use warp_core::ui::color::hex_color::coloru_from_hex_string;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{AnsiColorIdentifier, Fill as WarpThemeFill, WarpTheme};
 use warp_core::ui::Icon as WarpIcon;
@@ -1062,6 +1064,23 @@ const SEARCH_ICON_SIZE: f32 = 12.;
 const SEARCH_BAR_HEIGHT: f32 = 24.;
 const CONTROL_BAR_BUTTON_RADIUS: Radius = Radius::Pixels(4.);
 const SPLIT_BUTTON_HEIGHT: f32 = SEARCH_BAR_HEIGHT;
+
+/// Diameter of the small color dot rendered next to the project name in the
+/// vertical-tabs sidebar header (Task F1).
+const PROJECT_HEADER_DOT_SIZE: f32 = 8.;
+/// Horizontal gap between the color dot and the project name in the sidebar
+/// header.
+const PROJECT_HEADER_SPACING: f32 = 6.;
+/// Font size used for the project name label in the sidebar header.
+const PROJECT_HEADER_FONT_SIZE: f32 = 11.;
+/// Neutral grey used for the Inbox / unknown-project dot when no pinned color
+/// is available. Matches the rail's `RAIL_INBOX_COLOR`.
+const PROJECT_HEADER_FALLBACK_COLOR: ColorU = ColorU {
+    r: 154,
+    g: 160,
+    b: 166,
+    a: 255,
+};
 pub(super) const VERTICAL_TABS_ADD_TAB_POSITION_ID: &str = "vertical_tabs_add_tab_button";
 pub(super) const VERTICAL_TABS_SETTINGS_BUTTON_POSITION_ID: &str = "vertical_tabs_settings_button";
 
@@ -1154,6 +1173,77 @@ fn add_vertical_tab_insertion_target_overlay(
             child_anchor,
         ),
     );
+}
+
+/// Resolve the (display name, dot color) pair shown in the vertical-tabs
+/// sidebar header for the workspace's currently active project (Task F1).
+///
+/// * `None` (Inbox) renders as "Inbox" with the neutral fallback color.
+/// * A pinned project renders with its persisted name and color.
+/// * A stale `active_project_path` whose project is no longer pinned falls
+///   back to showing the path itself with the neutral color, so the user
+///   still sees what's filtering their tabs instead of a silent mismatch.
+fn project_header_label_and_color(
+    workspace: &Workspace,
+    app: &AppContext,
+) -> (String, ColorU) {
+    match workspace.active_project_path() {
+        None => ("Inbox".to_string(), PROJECT_HEADER_FALLBACK_COLOR),
+        Some(path) => {
+            let model = RailProjectsModel::as_ref(app);
+            match model.get(path) {
+                Some(p) => {
+                    let color = coloru_from_hex_string(&p.color)
+                        .unwrap_or(PROJECT_HEADER_FALLBACK_COLOR);
+                    (p.name.clone(), color)
+                }
+                None => (path.to_string(), PROJECT_HEADER_FALLBACK_COLOR),
+            }
+        }
+    }
+}
+
+/// Render the small "active project" strip at the very top of the vertical-
+/// tabs sidebar: an 8px color dot + the project name. Click handling lives on
+/// the rail itself; this strip is purely a visual indicator (Task F1).
+fn render_project_header_strip(
+    workspace: &Workspace,
+    appearance: &Appearance,
+    app: &AppContext,
+) -> Box<dyn Element> {
+    let theme = appearance.theme();
+    let main_text = theme.main_text_color(theme.background());
+    let (name, dot_color) = project_header_label_and_color(workspace, app);
+
+    let dot = ConstrainedBox::new(
+        Container::new(Empty::new().finish())
+            .with_background(ThemeFill::Solid(dot_color))
+            .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
+            .finish(),
+    )
+    .with_width(PROJECT_HEADER_DOT_SIZE)
+    .with_height(PROJECT_HEADER_DOT_SIZE)
+    .finish();
+
+    let label = Text::new_inline(name, appearance.ui_font_family(), PROJECT_HEADER_FONT_SIZE)
+        .with_color(main_text.into())
+        .finish();
+
+    Container::new(
+        Flex::row()
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(PROJECT_HEADER_SPACING)
+            .with_child(dot)
+            .with_child(Shrinkable::new(1., label).finish())
+            .finish(),
+    )
+    .with_padding(
+        Padding::uniform(CONTROL_BAR_VERTICAL_PADDING)
+            .with_left(GROUP_HORIZONTAL_PADDING)
+            .with_right(GROUP_HORIZONTAL_PADDING),
+    )
+    .finish()
 }
 
 fn render_control_bar(
@@ -1440,6 +1530,7 @@ fn render_vertical_tabs_panel(
     let panel_content = Flex::column()
         .with_main_axis_size(MainAxisSize::Max)
         .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+        .with_child(render_project_header_strip(workspace, appearance, app))
         .with_child(render_control_bar(
             state,
             workspace,
