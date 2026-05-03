@@ -400,4 +400,8 @@ pub enum ModelEvent {
         version: i32,
         title: String,
     },
+    SaveWindowActiveProjectPath {
+        window_id: i32,
+        project_path: Option<String>,
+    },
 }

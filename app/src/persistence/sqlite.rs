@@ -740,6 +740,11 @@ fn handle_model_event(event: ModelEvent, connection: &mut SqliteConnection) -> a
             title,
         } => save_ai_document_content(connection, &document_id, &content, version, &title)
             .context("error saving AI document content"),
+        ModelEvent::SaveWindowActiveProjectPath {
+            window_id,
+            project_path,
+        } => save_window_active_project_path(connection, window_id, project_path)
+            .context("error saving window active_project_path"),
     }
 }
 
@@ -814,6 +819,24 @@ struct SaveAppStateNodeTraversal<'a> {
     parent_pane_node_id: Option<i32>,
 }
 
+/// Persist the active project path for a single window row. Used by
+/// `Workspace::switch_active_project` to push the change incrementally; the
+/// next bulk `Snapshot` will overwrite this column with whatever value the
+/// in-memory `Workspace` reports.
+fn save_window_active_project_path(
+    conn: &mut SqliteConnection,
+    window_id_arg: i32,
+    project_path_arg: Option<String>,
+) -> Result<()> {
+    use schema::windows::dsl::*;
+
+    diesel::update(windows.filter(id.eq(window_id_arg)))
+        .set(active_project_path.eq(project_path_arg))
+        .execute(conn)?;
+
+    Ok(())
+}
+
 // Saves the app state snapshot in the sqlite database. Removes any old app state.
 // Does so in a transaction so we're never in a partial state.
 fn save_app_state(conn: &mut SqliteConnection, app_state: &AppState) -> Result<()> {
@@ -879,6 +902,7 @@ fn save_app_state(conn: &mut SqliteConnection, app_state: &AppState) -> Result<(
                     .agent_management_filters
                     .as_ref()
                     .and_then(|f| serde_json::to_string(f).ok()),
+                active_project_path: window.active_project_path.clone(),
             };
             diesel::insert_into(schema::windows::dsl::windows)
                 .values(new_window)
@@ -2883,6 +2907,7 @@ fn read_sqlite_data(
                 agent_management_filters: window
                     .agent_management_filters
                     .and_then(|s| serde_json::from_str(&s).ok()),
+                active_project_path: window.active_project_path,
             }
         })
         .collect();

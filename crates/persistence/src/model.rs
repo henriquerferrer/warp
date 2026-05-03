@@ -344,6 +344,7 @@ pub struct NewWindow {
     pub agent_management_filters: Option<String>,
     pub left_panel_open: Option<bool>,
     pub vertical_tabs_panel_open: Option<bool>,
+    pub active_project_path: Option<String>,
 }
 
 #[derive(Identifiable, Queryable, Associations)]

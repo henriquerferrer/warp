@@ -3633,6 +3633,7 @@ impl Workspace {
             } => {
                 let active_tab_index = window_snapshot.active_tab_index;
                 let restored_left_panel_open = window_snapshot.left_panel_open;
+                self.active_project_path = window_snapshot.active_project_path.clone();
 
                 window_snapshot
                     .tabs
@@ -10264,6 +10265,7 @@ impl Workspace {
             left_panel_width,
             right_panel_width,
             agent_management_filters,
+            active_project_path: self.active_project_path.clone(),
         }
     }
 
@@ -20041,10 +20043,37 @@ impl Workspace {
 
     fn switch_active_project(
         &mut self,
-        _project_path: Option<String>,
-        _ctx: &mut ViewContext<Self>,
+        new_path: Option<String>,
+        ctx: &mut ViewContext<Self>,
     ) {
-        log::info!("TODO Phase E: switch_active_project");
+        if self.active_project_path == new_path {
+            return;
+        }
+        let from = self.active_project_path.clone();
+        self.active_project_path = new_path.clone();
+
+        // Persist the change incrementally. The next bulk `Snapshot` (triggered
+        // by `should_save_app_state_on_action` for `SwitchActiveProject`) will
+        // overwrite this row, but emitting the granular event keeps the column
+        // current in case the snapshot is delayed.
+        if let Some(sender) = self.model_event_sender.as_ref() {
+            let event = ModelEvent::SaveWindowActiveProjectPath {
+                window_id: self.window_id.as_usize() as i32,
+                project_path: new_path.clone(),
+            };
+            if let Err(err) = sender.send(event) {
+                log::error!("Failed to persist active_project_path: {err}");
+            }
+        }
+
+        // E3 will replace this with last-active-tab restoration.
+        log::info!(
+            "switched active project: {:?} -> {:?} (E3 pending: tab restoration)",
+            from,
+            new_path
+        );
+
+        ctx.notify();
     }
 
     fn pin_project(

@@ -153,6 +153,7 @@ fn test_terminal_window_snapshot(vertical_tabs_panel_open: bool) -> WindowSnapsh
         left_panel_width: None,
         right_panel_width: None,
         agent_management_filters: None,
+        active_project_path: None,
     }
 }
 
@@ -236,6 +237,7 @@ fn test_sqlite_round_trips_custom_vertical_tabs_title() {
             left_panel_width: None,
             right_panel_width: None,
             agent_management_filters: None,
+            active_project_path: None,
         }],
         active_window_index: Some(0),
         block_lists: Default::default(),
@@ -308,6 +310,7 @@ fn test_sqlite_round_trips_code_pane_with_multiple_tabs() {
             left_panel_width: None,
             right_panel_width: None,
             agent_management_filters: None,
+            active_project_path: None,
         }],
         active_window_index: Some(0),
         block_lists: Default::default(),

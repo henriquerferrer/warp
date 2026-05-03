@@ -27,6 +27,13 @@ impl WindowId {
     pub fn from_usize(value: usize) -> WindowId {
         WindowId(value)
     }
+
+    /// Returns the raw `usize` representation of this `WindowId`. Useful for
+    /// callers that need to interop with persistence layers or other systems
+    /// keyed by integer ids.
+    pub fn as_usize(&self) -> usize {
+        self.0
+    }
 }
 
 impl fmt::Display for WindowId {

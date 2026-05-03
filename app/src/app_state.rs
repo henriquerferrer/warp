@@ -56,6 +56,10 @@ pub struct WindowSnapshot {
     pub left_panel_width: Option<f32>,
     pub right_panel_width: Option<f32>,
     pub agent_management_filters: Option<PersistedAgentManagementFilters>,
+    /// Path of the active project for this window when the snapshot was taken,
+    /// or `None` when the global "Inbox" view is active. Restored on startup
+    /// to drive the projects rail's active-accent state.
+    pub active_project_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
