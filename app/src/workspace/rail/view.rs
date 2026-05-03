@@ -25,7 +25,7 @@ use warpui::elements::{
     AcceptedByDropTarget, Border, ChildAnchor, ConstrainedBox, Container, CornerRadius,
     CrossAxisAlignment, DragAxis, Draggable, DraggableState, DropTarget, DropTargetData, Element,
     Empty, Flex, Hoverable, MainAxisSize, MouseStateHandle, Padding, ParentAnchor, ParentElement,
-    Radius, Stack, Text,
+    Radius, Text,
 };
 use warpui::platform::Cursor;
 use warpui::prelude::Align;
@@ -581,14 +581,12 @@ fn render_plus_button(appearance: &Appearance, theme: &WarpTheme) -> Box<dyn Ele
         .with_width(RAIL_ACCENT_BAR_WIDTH)
         .with_height(RAIL_ACCENT_BAR_HEIGHT)
         .finish();
-    let row = Flex::row()
+    Flex::row()
         .with_cross_axis_alignment(CrossAxisAlignment::Center)
         .with_spacing(2.)
         .with_child(spacer)
         .with_child(tile)
-        .finish();
-
-    Stack::new().with_child(row).finish()
+        .finish()
 }
 
 /// Parse a project's persisted `color` field into a `ColorU`. The model
