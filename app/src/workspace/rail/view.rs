@@ -6,8 +6,15 @@
 //!   * pinned project items in `rail_position` order,
 //!   * a `+` button at the bottom (no-op until D5).
 //!
-//! Click handlers dispatch `WorkspaceAction::SwitchActiveProject`. Tab counts,
-//! context menus, drag, and the pin dialog are deferred to D2-D5.
+//! Click handlers dispatch `WorkspaceAction::SwitchActiveProject`.
+//! Right-click opens a context menu (Task D3). Pinned project items are
+//! drag sources and `DropTarget`s sit between rows so that dropping
+//! dispatches `WorkspaceAction::ReorderProject` (Task D4). The Inbox row
+//! and the `+` button are neither drag sources nor drop targets.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::Vector2F;
@@ -15,8 +22,9 @@ use warp_core::ui::color::hex_color::coloru_from_hex_string;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{Fill as ThemeFill, WarpTheme};
 use warpui::elements::{
-    Border, Container, CornerRadius, CrossAxisAlignment, Element, Empty, Flex, Hoverable,
-    MainAxisSize, MouseStateHandle, Padding, ParentElement, Radius, Stack, Text,
+    AcceptedByDropTarget, Border, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
+    DragAxis, Draggable, DraggableState, DropTarget, DropTargetData, Element, Empty, Flex,
+    Hoverable, MainAxisSize, MouseStateHandle, Padding, ParentElement, Radius, Stack, Text,
 };
 use warpui::platform::Cursor;
 use warpui::prelude::Align;
@@ -32,8 +40,6 @@ use crate::workspace::view::Workspace;
 const RAIL_WIDTH: f32 = 42.;
 /// Size of each rail item's tile (the rounded square that holds the glyph).
 const RAIL_ITEM_SIZE: f32 = 28.;
-/// Vertical spacing between rail items (between Inbox / each pinned project / `+`).
-const RAIL_ITEM_SPACING: f32 = 4.;
 /// Padding from the top/bottom of the rail to the first/last item.
 const RAIL_VERTICAL_PADDING: f32 = 6.;
 /// Corner radius for rail item tiles.
@@ -65,6 +71,87 @@ const RAIL_INBOX_COLOR: ColorU = ColorU {
     b: 166,
     a: 255,
 };
+/// Height of the invisible drop-target gap rendered between rail items. Tall
+/// enough that the user can land a drag in it even with a small drag axis,
+/// short enough that it doesn't shift the visible rail layout away from D1.
+const RAIL_DROP_TARGET_HEIGHT: f32 = 6.;
+/// Thickness of the highlight bar drawn inside the active drop target.
+const RAIL_DROP_INDICATOR_HEIGHT: f32 = 2.;
+/// Horizontal inset of the highlight bar from the rail's edges.
+const RAIL_DROP_INDICATOR_INSET: f32 = 4.;
+/// Threshold (pixels) that the mouse must move before a drag begins. Tighter
+/// than warpui's default 5px so the rail doesn't feel "sticky" — pinned
+/// items are small targets with no other left-mouse semantics besides click.
+const RAIL_DRAG_THRESHOLD: f32 = 4.;
+/// Translucent overlay applied to a project's tile while it is being dragged
+/// so the user can tell which item the dragged ghost represents.
+const RAIL_DRAGGING_TILE_OPACITY: u8 = 25;
+
+/// Drop-target payload for the projects rail (Task D4). Each `DropTarget`
+/// wraps a thin row between (or above/below) pinned items; on drop, the
+/// dragged project is reordered to `insertion_index`.
+///
+/// `RailProjectsModel::reorder` clamps `new_position` so any out-of-range
+/// index is safe; the rail still emits in-range values by construction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RailDropTargetData {
+    pub insertion_index: usize,
+}
+
+impl DropTargetData for RailDropTargetData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Per-workspace transient state for the rail's drag-to-reorder behavior
+/// (Task D4). Owned by `Workspace` and read/updated by the rail renderer
+/// and its drag callbacks.
+///
+/// Held in interior-mutability containers because:
+///   * `Draggable` callbacks receive `&AppContext` (not `&mut Workspace`),
+///     so the `on_drag` handler updates `hover_index` directly via a `Cell`
+///     without needing a dedicated `WorkspaceAction`.
+///   * `DraggableState` must be stable across re-renders (it carries the
+///     in-flight drag's mouse position), so we cache one per project path
+///     in a `RefCell<HashMap>`. Stale entries are pruned at render time.
+#[derive(Default)]
+pub struct RailViewState {
+    drag_states: RefCell<HashMap<String, DraggableState>>,
+    hover_index: Rc<Cell<Option<usize>>>,
+}
+
+impl RailViewState {
+    /// Get-or-create the persistent `DraggableState` for the given project
+    /// path. Cleared lazily by `prune_drag_states`.
+    fn drag_state_for(&self, path: &str) -> DraggableState {
+        let mut map = self.drag_states.borrow_mut();
+        map.entry(path.to_string()).or_default().clone()
+    }
+
+    /// Drop cached drag states for projects no longer in `keep`.
+    fn prune_drag_states(&self, keep: &[String]) {
+        let mut map = self.drag_states.borrow_mut();
+        map.retain(|k, _| keep.iter().any(|p| p == k));
+    }
+
+    fn hover_index(&self) -> Option<usize> {
+        self.hover_index.get()
+    }
+
+    fn hover_index_handle(&self) -> Rc<Cell<Option<usize>>> {
+        self.hover_index.clone()
+    }
+
+    /// True if any cached `DraggableState` reports an active drag. Used to
+    /// reveal drop-target gaps only while a drag is in flight.
+    fn any_dragging(&self) -> bool {
+        self.drag_states
+            .borrow()
+            .values()
+            .any(|s| s.is_dragging())
+    }
+}
 
 /// Entry point for rendering the projects rail. Mounted to the LEFT of
 /// `left_panel` in the workspace's main row.
@@ -73,27 +160,59 @@ pub fn render_rail(workspace: &Workspace, app: &AppContext) -> Box<dyn Element> 
     let theme = appearance.theme();
     let pinned: Vec<RailProject> = RailProjectsModel::as_ref(app).pinned_projects();
     let active = workspace.active_project_path();
+    let rail_state = workspace.rail_view_state();
+
+    // Drop the cached `DraggableState` for any project that has been
+    // unpinned since the last render so the map doesn't grow without bound.
+    let pinned_paths: Vec<String> = pinned.iter().map(|p| p.path.clone()).collect();
+    rail_state.prune_drag_states(&pinned_paths);
+
+    let hover_index = rail_state.hover_index();
+    let any_dragging = rail_state.any_dragging();
 
     let mut column = Flex::column()
         .with_main_axis_size(MainAxisSize::Max)
         .with_cross_axis_alignment(CrossAxisAlignment::Center)
-        .with_spacing(RAIL_ITEM_SPACING);
+        .with_spacing(0.);
 
     // Inbox is always the first item and represents the "no active project"
     // state. Clicking dispatches SwitchActiveProject { project_path: None }.
+    // Inbox is NOT a drag source and NOT a drop target (Task D4): items
+    // can't be reordered above the Inbox row.
     column = column.with_child(render_rail_item(
         RailItemKind::Inbox,
         active.is_none(),
+        rail_state,
         appearance,
         theme,
     ));
 
-    for project in pinned {
+    // The first drop target — index 0 — sits between Inbox and the first
+    // pinned item. Subsequent drop targets sit between consecutive pinned
+    // items, and one final drop target sits below the last pinned item
+    // (insertion_index == pinned.len()).
+    column = column.with_child(render_drop_target_gap(
+        0,
+        any_dragging,
+        hover_index == Some(0),
+        theme,
+    ));
+
+    for (i, project) in pinned.into_iter().enumerate() {
         let is_active = active == Some(project.path.as_str());
         column = column.with_child(render_rail_item(
             RailItemKind::Project(project),
             is_active,
+            rail_state,
             appearance,
+            theme,
+        ));
+        // Drop target after this row.
+        let next_index = i + 1;
+        column = column.with_child(render_drop_target_gap(
+            next_index,
+            any_dragging,
+            hover_index == Some(next_index),
             theme,
         ));
     }
@@ -127,15 +246,18 @@ enum RailItemKind {
 /// `Flex::row` with a leading [accent bar | spacer] of fixed width, so active
 /// vs inactive rows occupy the same horizontal extent and the tile column
 /// never shifts when activation changes.
+///
+/// Project rows are wrapped in a `Draggable` (Task D4); Inbox rows are not.
 fn render_rail_item(
     kind: RailItemKind,
     is_active: bool,
+    rail_state: &RailViewState,
     appearance: &Appearance,
     theme: &WarpTheme,
 ) -> Box<dyn Element> {
     // `right_click_path` is `Some(path)` for project rows and `None` for
     // Inbox; Inbox has no editable state, so no context menu (Task D3).
-    let (glyph, color, action, right_click_path) = match &kind {
+    let (glyph, color, action, project_path) = match &kind {
         RailItemKind::Inbox => (
             // ASCII fallback: Unicode Inbox/tray glyphs aren't reliably
             // present in the bundled UI font. A solid square reads as a
@@ -170,13 +292,25 @@ fn render_rail_item(
     let font_family = appearance.ui_font_family();
     let main_text = theme.main_text_color(theme.background());
 
+    // For project rows, query the persistent drag state up front so we can
+    // dim the source tile while a drag is in flight. Inbox rows aren't
+    // draggable so this stays `false`.
+    let is_dragging = match &project_path {
+        Some(path) => rail_state.drag_state_for(path).is_dragging(),
+        None => false,
+    };
+
     // Hoverable owns the tile and the click handler. The accent bar is laid
     // out as a separate element next to the tile inside a Flex::row so its
     // 2px width does not shift the tile.
     let mouse_state = MouseStateHandle::default();
     let glyph_for_closure = glyph.clone();
     let mut tile_builder = Hoverable::new(mouse_state, move |hover| {
-        let tile_opacity = if is_active {
+        let tile_opacity = if is_dragging {
+            // Dim the source so the user can tell the dragged ghost
+            // corresponds to this row.
+            RAIL_DRAGGING_TILE_OPACITY
+        } else if is_active {
             RAIL_ACTIVE_TILE_OPACITY
         } else if hover.is_hovered() {
             RAIL_HOVER_TILE_OPACITY
@@ -202,7 +336,7 @@ fn render_rail_item(
         .with_color(glyph_color)
         .finish();
 
-        let tile_inner = warpui::elements::ConstrainedBox::new(Align::new(glyph_element).finish())
+        let tile_inner = ConstrainedBox::new(Align::new(glyph_element).finish())
             .with_width(RAIL_ITEM_SIZE)
             .with_height(RAIL_ITEM_SIZE)
             .finish();
@@ -219,7 +353,8 @@ fn render_rail_item(
 
     // Right-click opens the rail context menu (Task D3). Inbox rows pass
     // `None` and skip this binding — Inbox has no editable state.
-    if let Some(path) = right_click_path {
+    if let Some(path) = &project_path {
+        let path = path.clone();
         tile_builder = tile_builder.on_right_click(move |ctx, _, position: Vector2F| {
             ctx.dispatch_typed_action(WorkspaceAction::ToggleRailContextMenu {
                 path: path.clone(),
@@ -230,12 +365,12 @@ fn render_rail_item(
 
     let tile = tile_builder.finish();
 
-    if is_active {
+    let row = if is_active {
         // Compose the accent bar + tile in a Stack so the bar overlays at
         // the leading edge without taking horizontal space (which would
         // misalign tiles vs inactive rows). The bar is left-aligned via a
         // Flex::row of [bar, spacer], stacked under the tile.
-        let accent_bar = warpui::elements::ConstrainedBox::new(
+        let accent_bar = ConstrainedBox::new(
             Container::new(Empty::new().finish())
                 .with_background(ThemeFill::Solid(theme.accent().into()))
                 .with_corner_radius(CornerRadius::with_all(Radius::Pixels(
@@ -258,7 +393,7 @@ fn render_rail_item(
     } else {
         // Inactive rows reserve the same leading space (bar width + spacing)
         // so the tile column doesn't shift when activation changes.
-        let spacer = warpui::elements::ConstrainedBox::new(Empty::new().finish())
+        let spacer = ConstrainedBox::new(Empty::new().finish())
             .with_width(RAIL_ACCENT_BAR_WIDTH)
             .with_height(RAIL_ACCENT_BAR_HEIGHT)
             .finish();
@@ -268,7 +403,109 @@ fn render_rail_item(
             .with_child(spacer)
             .with_child(tile)
             .finish()
-    }
+    };
+
+    // Project rows are draggable; Inbox is not. Inbox is the global "all
+    // tabs" view and never participates in rail ordering.
+    let Some(path) = project_path else {
+        return row;
+    };
+    wrap_project_row_with_drag(row, path, rail_state)
+}
+
+/// Wrap a rendered project row in a `Draggable` that tracks the drag state
+/// in `rail_state`, updates the hover-target index on drag, and dispatches
+/// `WorkspaceAction::ReorderProject` on drop.
+///
+/// The `Draggable` only accepts `RailDropTargetData`, so dragging over a
+/// vertical-tabs `DropTarget` (or any other unrelated target) does not
+/// trigger a reorder, and dropping outside any rail target is a no-op.
+fn wrap_project_row_with_drag(
+    row: Box<dyn Element>,
+    path: String,
+    rail_state: &RailViewState,
+) -> Box<dyn Element> {
+    let drag_state = rail_state.drag_state_for(&path);
+    let hover_index = rail_state.hover_index_handle();
+    let path_for_drop = path.clone();
+
+    // `is_accepted_by_drop_target_handler` is consulted both when computing
+    // the drop target during `on_drag` and when computing it on `on_drop`.
+    // Restricting it to `RailDropTargetData` means dragging a rail item
+    // over a tab-bar drop target is silently ignored, which is the desired
+    // behavior — we don't want to "drop" a project onto a tab.
+    Draggable::new(drag_state, row)
+        .with_drag_axis(DragAxis::VerticalOnly)
+        .with_drag_threshold(RAIL_DRAG_THRESHOLD)
+        .with_accepted_by_drop_target_fn(|data, _| {
+            if data.as_any().is::<RailDropTargetData>() {
+                AcceptedByDropTarget::Yes
+            } else {
+                AcceptedByDropTarget::No
+            }
+        })
+        .on_drag({
+            let hover_index = hover_index.clone();
+            move |_, _, _, drop_target_data| {
+                let next = drop_target_data
+                    .and_then(|d| d.as_any().downcast_ref::<RailDropTargetData>())
+                    .map(|d| d.insertion_index);
+                hover_index.set(next);
+            }
+        })
+        .on_drop(move |ctx, _, _, drop_target_data| {
+            // Always clear the hover indicator, even on a cancelled drop
+            // (released outside any rail drop target).
+            hover_index.set(None);
+            if let Some(target) = drop_target_data
+                .and_then(|d| d.as_any().downcast_ref::<RailDropTargetData>())
+            {
+                ctx.dispatch_typed_action(WorkspaceAction::ReorderProject {
+                    path: path_for_drop.clone(),
+                    new_position: target.insertion_index as i32,
+                });
+            }
+        })
+        .finish()
+}
+
+/// Render an interstitial drop target between rail items. Renders to a
+/// fixed `RAIL_DROP_TARGET_HEIGHT` so all gaps are reachable even when no
+/// drag is in flight; while a drag is active and the target is the current
+/// hover, a subtle bar is drawn inside it as a drop indicator.
+fn render_drop_target_gap(
+    insertion_index: usize,
+    any_dragging: bool,
+    is_hovered: bool,
+    theme: &WarpTheme,
+) -> Box<dyn Element> {
+    let indicator: Box<dyn Element> = if any_dragging && is_hovered {
+        let bar = Container::new(Empty::new().finish())
+            .with_background(ThemeFill::Solid(theme.accent().into()))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(
+                RAIL_DROP_INDICATOR_HEIGHT / 2.,
+            )))
+            .finish();
+        ConstrainedBox::new(bar)
+            .with_height(RAIL_DROP_INDICATOR_HEIGHT)
+            .finish()
+    } else {
+        Empty::new().finish()
+    };
+
+    let inner = Container::new(Align::new(indicator).finish())
+        .with_padding(
+            Padding::uniform(0.)
+                .with_left(RAIL_DROP_INDICATOR_INSET)
+                .with_right(RAIL_DROP_INDICATOR_INSET),
+        )
+        .finish();
+
+    let sized = ConstrainedBox::new(inner)
+        .with_height(RAIL_DROP_TARGET_HEIGHT)
+        .finish();
+
+    DropTarget::new(sized, RailDropTargetData { insertion_index }).finish()
 }
 
 /// Render the trailing `+` button. No-op in D1; D5 will wire it to open the

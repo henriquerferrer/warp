@@ -1047,6 +1047,10 @@ pub struct Workspace {
     /// reads this to decide which item shows the active accent. Phase E will
     /// actually filter the tab list by this value; D1 only renders.
     active_project_path: Option<String>,
+    /// Rail-local transient state for drag-to-reorder (Task D4): cached
+    /// `DraggableState`s keyed by project path and the current drop-target
+    /// hover index. Read by the rail renderer; no other surface touches it.
+    rail_view_state: crate::workspace::rail::view::RailViewState,
 }
 
 impl Workspace {
@@ -1059,6 +1063,13 @@ impl Workspace {
     /// active accent.
     pub fn active_project_path(&self) -> Option<&str> {
         self.active_project_path.as_deref()
+    }
+
+    /// Rail-local transient drag state (Task D4). Read by the rail renderer
+    /// to set up `Draggable` callbacks and to drive the drop-indicator
+    /// highlight; not touched by any other surface.
+    pub fn rail_view_state(&self) -> &crate::workspace::rail::view::RailViewState {
+        &self.rail_view_state
     }
 
     fn tab_rename_editor_font_size(ctx: &AppContext, appearance: &Appearance) -> f32 {
@@ -3185,6 +3196,7 @@ impl Workspace {
             remove_tab_config_confirmation_dialog:
                 Self::build_remove_tab_config_confirmation_dialog(ctx),
             active_project_path: None,
+            rail_view_state: Default::default(),
         };
 
         ws.configure_new_workspace(workspace_setting, ctx);
