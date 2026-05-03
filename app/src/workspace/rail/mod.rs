@@ -180,6 +180,29 @@ impl RailProjectsModel {
         ctx.emit(RailProjectEvent::Reordered);
     }
 
+    /// Return the path of the pinned project whose primary directory is the longest
+    /// path prefix of `cwd`. Ties broken by ascending `rail_position`.
+    pub fn match_pinned_project_for_path(&self, cwd: &str) -> Option<String> {
+        let cwd_path = std::path::Path::new(cwd);
+        let mut best: Option<&RailProject> = None;
+        for p in self.pinned.values() {
+            if cwd_path.starts_with(&p.path) {
+                match best {
+                    None => best = Some(p),
+                    Some(current)
+                        if p.path.len() > current.path.len()
+                            || (p.path.len() == current.path.len()
+                                && p.rail_position < current.rail_position) =>
+                    {
+                        best = Some(p)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best.map(|p| p.path.clone())
+    }
+
     fn next_rail_position(&self) -> i32 {
         self.pinned
             .values()

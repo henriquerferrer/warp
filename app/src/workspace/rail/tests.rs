@@ -102,3 +102,24 @@ fn reorder_moves_project_and_resequences() {
         });
     });
 }
+
+#[test]
+fn longest_prefix_match_picks_most_specific() {
+    App::test((), |mut app| async move {
+        let model = make_model_for_test(&mut app);
+        model.update(&mut app, |m, ctx| {
+            m.pin("/repos".into(), "monorepo".into(), "blue".into(), "M".into(), ctx);
+            m.pin("/repos/inner".into(), "inner".into(), "red".into(), "I".into(), ctx);
+
+            assert_eq!(
+                m.match_pinned_project_for_path("/repos/inner/src/lib.rs"),
+                Some("/repos/inner".to_string())
+            );
+            assert_eq!(
+                m.match_pinned_project_for_path("/repos/other/src/lib.rs"),
+                Some("/repos".to_string())
+            );
+            assert_eq!(m.match_pinned_project_for_path("/elsewhere"), None);
+        });
+    });
+}
