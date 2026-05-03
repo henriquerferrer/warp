@@ -3014,3 +3014,85 @@ fn test_open_cloud_agent_setup_guide_action_opens_management_view_and_is_idempot
         });
     });
 }
+
+/// Regression test for Task F2: switching the active rail project must scope
+/// the workspace's `visible_tabs` to the tabs tagged for that project. Tabs
+/// from other projects keep their pane-groups alive (their processes still
+/// run) but are filtered out of the visible set the top tab bar renders.
+#[test]
+fn vertical_tabs_show_only_active_project_panes() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+
+        workspace.update(&mut app, |workspace, ctx| {
+            // Pin two projects so SwitchActiveProject has somewhere to switch
+            // to. The rail's pin path is exercised by other tests; here we
+            // just need the model to resolve the paths so tabs created while
+            // each project is active inherit the project tag.
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(
+                ctx,
+                |m, ctx| {
+                    m.pin(
+                        "/a".to_string(),
+                        "a".to_string(),
+                        "#ff0000".to_string(),
+                        "A".to_string(),
+                        ctx,
+                    );
+                    m.pin(
+                        "/b".to_string(),
+                        "b".to_string(),
+                        "#0000ff".to_string(),
+                        "B".to_string(),
+                        ctx,
+                    );
+                },
+            );
+
+            // Activate /a and add a tab. New tabs inherit `active_project_path`,
+            // so this tab should be tagged with /a.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/a".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+
+            // Switch to /b and add a tab; that tab should be tagged with /b.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/b".to_string()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+
+            // Switch back to /a. Only the /a-tagged tab should be visible; the
+            // /b-tagged tab still exists in `workspace.tabs` but is filtered
+            // out of `visible_tabs`. The starter tab created by `mock_workspace`
+            // belongs to Inbox (None) and is also hidden under /a.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/a".to_string()),
+                },
+                ctx,
+            );
+
+            let visible = workspace.visible_tabs();
+            assert_eq!(
+                visible.len(),
+                1,
+                "expected exactly one visible tab under /a, got {}",
+                visible.len()
+            );
+            assert_eq!(visible[0].1.project_path(), Some("/a"));
+
+            // Sanity: total tab count exceeds visible count, confirming the
+            // filter is doing the work (and not just reflecting tab deletion).
+            assert!(workspace.tabs.len() > visible.len());
+        });
+    });
+}
