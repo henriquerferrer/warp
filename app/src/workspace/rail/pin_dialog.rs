@@ -82,19 +82,29 @@ const HEADER_TITLE_FONT_SIZE: f32 = 16.;
 const HEADER_PADDING_TOP: f32 = 24.;
 const HEADER_PADDING_BOTTOM: f32 = 12.;
 const CONTENT_HORIZONTAL_PADDING: f32 = 24.;
-const SECTION_GAP: f32 = 16.;
-const LABEL_BOTTOM_MARGIN: f32 = 4.;
-const BODY_BOTTOM_PADDING: f32 = 16.;
+const SECTION_GAP: f32 = 18.;
+const LABEL_BOTTOM_MARGIN: f32 = 6.;
+const BODY_BOTTOM_PADDING: f32 = 20.;
 const FOOTER_VERTICAL_PADDING: f32 = 12.;
 const FOOTER_BUTTON_HEIGHT: f32 = 32.;
-const FOOTER_BUTTON_HORIZONTAL_PADDING: f32 = 12.;
+const FOOTER_BUTTON_HORIZONTAL_PADDING: f32 = 14.;
 const FOOTER_BUTTON_GAP: f32 = 8.;
-const FOOTER_BUTTON_RADIUS: Radius = Radius::Pixels(4.);
-const SWATCH_SIZE: f32 = 24.;
-const SWATCH_GAP: f32 = 6.;
-const SWATCH_RADIUS: Radius = Radius::Pixels(4.);
+const FOOTER_BUTTON_RADIUS: Radius = Radius::Pixels(6.);
+const SWATCH_SIZE: f32 = 28.;
+const SWATCH_GAP: f32 = 8.;
+const SWATCH_RADIUS: Radius = Radius::Pixels(6.);
 const SWATCH_BORDER_WIDTH: f32 = 2.;
-const FIELD_HEIGHT: f32 = 28.;
+/// Standardised height for all in-body input fields and inline buttons.
+/// Matches `FOOTER_BUTTON_HEIGHT` so primary surfaces don't visually shear
+/// against each other.
+const FIELD_HEIGHT: f32 = 32.;
+/// Minimum width for the inline "Choose folder…" button so it doesn't get
+/// squeezed when the path text is long.
+const FOLDER_BUTTON_MIN_WIDTH: f32 = 124.;
+/// Width of the glyph editor field. Wide enough to display the live glyph
+/// preview alongside the editor caret without truncation; narrow enough to
+/// reinforce that the field accepts a single character.
+const GLYPH_FIELD_WIDTH: f32 = 96.;
 
 /// Mode in which the dialog was opened. Determines whether the path field is
 /// editable (pin new) or locked (edit existing) and which event the dialog
@@ -351,22 +361,25 @@ impl PinProjectDialog {
             .clone()
             .unwrap_or_else(|| "No folder selected".to_string());
         let path_color = if self.path.is_some() { main_text } else { sub_text };
-        let path_text = Container::new(
-            Text::new_inline(
-                path_text_str,
-                appearance.ui_font_family(),
-                appearance.ui_font_size(),
-            )
-            .with_color(path_color.into())
-            .finish(),
+        let path_label = Text::new_inline(
+            path_text_str,
+            appearance.ui_font_family(),
+            appearance.ui_font_size(),
         )
-        .with_padding_left(8.)
-        .with_padding_right(8.)
-        .with_padding_top(6.)
-        .with_padding_bottom(6.)
-        .with_background(internal_colors::fg_overlay_1(theme))
-        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-        .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)))
+        .with_color(path_color.into())
+        .finish();
+        let path_text = ConstrainedBox::new(
+            Container::new(warpui::elements::Align::new(path_label).left().finish())
+                .with_padding_left(10.)
+                .with_padding_right(10.)
+                .with_background(internal_colors::fg_overlay_1(theme))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                .with_border(
+                    Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)),
+                )
+                .finish(),
+        )
+        .with_height(FIELD_HEIGHT)
         .finish();
 
         // The path field is read-only when editing an existing pinned
@@ -380,15 +393,26 @@ impl PinProjectDialog {
             .with_child(Shrinkable::new(1., path_text).finish());
 
         if editable {
+            // The button uses the `Basic` variant — a subtle filled chip that
+            // pairs cleanly with the read-only path field beside it. `Outlined`
+            // would create a competing border next to the field's own border.
+            // A min-width keeps the label "Choose folder…" from being squeezed
+            // when the path text is short.
+            let label = if self.path.is_some() {
+                "Change folder…".to_string()
+            } else {
+                "Choose folder…".to_string()
+            };
             let button = appearance
                 .ui_builder()
                 .button(
-                    ButtonVariant::Outlined,
+                    ButtonVariant::Basic,
                     self.open_folder_button_mouse_state.clone(),
                 )
-                .with_text_label("Choose folder…".to_string())
+                .with_text_label(label)
                 .with_style(UiComponentStyles {
                     height: Some(FIELD_HEIGHT),
+                    width: Some(FOLDER_BUTTON_MIN_WIDTH),
                     padding: Some(
                         Coords::uniform(0.)
                             .left(FOOTER_BUTTON_HORIZONTAL_PADDING)
@@ -408,7 +432,7 @@ impl PinProjectDialog {
         row.finish()
     }
 
-    fn render_color_grid(&self) -> Box<dyn Element> {
+    fn render_color_grid(&self, appearance: &Appearance) -> Box<dyn Element> {
         let mut rows = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Start)
@@ -423,7 +447,7 @@ impl PinProjectDialog {
                 .with_spacing(SWATCH_GAP);
             for col_idx in 0..columns {
                 let i = row_idx * columns + col_idx;
-                row = row.with_child(self.render_swatch(i));
+                row = row.with_child(self.render_swatch(i, appearance));
             }
             rows = rows.with_child(row.finish());
         }
@@ -431,14 +455,18 @@ impl PinProjectDialog {
         rows.finish()
     }
 
-    fn render_swatch(&self, index: usize) -> Box<dyn Element> {
+    fn render_swatch(&self, index: usize, appearance: &Appearance) -> Box<dyn Element> {
         let hex = SWATCH_PALETTE[index];
         let is_selected =
             self.color.eq_ignore_ascii_case(hex) || self.color.eq_ignore_ascii_case(&hex[1..]);
         let mouse_state = self.swatch_mouse_states[index].clone();
         let color = parse_hex_color(hex);
+        // Selected swatches get an outline using the theme accent color so
+        // selection reads consistently with other rail/active-state cues.
+        // (Earlier this was hardcoded to white, which clashed in light themes.)
+        let accent_fill = ElementFill::Solid(appearance.theme().accent().into());
 
-        Hoverable::new(mouse_state, move |_| {
+        Hoverable::new(mouse_state, move |hover| {
             let inner = ConstrainedBox::new(Empty::new().finish())
                 .with_width(SWATCH_SIZE)
                 .with_height(SWATCH_SIZE)
@@ -447,11 +475,16 @@ impl PinProjectDialog {
                 .with_background(ElementFill::Solid(color))
                 .with_corner_radius(CornerRadius::with_all(SWATCH_RADIUS));
             if is_selected {
-                // Outline the selected swatch with a contrasting border.
                 tile = tile.with_border(
-                    Border::all(SWATCH_BORDER_WIDTH).with_border_fill(ElementFill::Solid(
-                        ColorU::new(255, 255, 255, 255),
-                    )),
+                    Border::all(SWATCH_BORDER_WIDTH).with_border_fill(accent_fill.clone()),
+                );
+            } else if hover.is_hovered() {
+                // Subtle hover ring at half the selected-border width so
+                // hovered-but-unselected swatches feel responsive without
+                // being mistaken for the active selection.
+                tile = tile.with_border(
+                    Border::all(SWATCH_BORDER_WIDTH / 2.)
+                        .with_border_fill(accent_fill.clone()),
                 );
             }
             tile.finish()
@@ -538,15 +571,21 @@ impl View for PinProjectDialog {
                 .with_margin_top(SECTION_GAP)
                 .finish(),
         );
-        let name_field = Container::new(ChildView::new(&self.name_editor).finish())
-            .with_padding_left(8.)
-            .with_padding_right(8.)
-            .with_padding_top(6.)
-            .with_padding_bottom(6.)
+        let name_field = ConstrainedBox::new(
+            Container::new(
+                warpui::elements::Align::new(ChildView::new(&self.name_editor).finish())
+                    .left()
+                    .finish(),
+            )
+            .with_padding_left(10.)
+            .with_padding_right(10.)
             .with_background(internal_colors::fg_overlay_1(theme))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
             .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)))
-            .finish();
+            .finish(),
+        )
+        .with_height(FIELD_HEIGHT)
+        .finish();
         body.add_child(name_field);
 
         // Color grid
@@ -555,7 +594,7 @@ impl View for PinProjectDialog {
                 .with_margin_top(SECTION_GAP)
                 .finish(),
         );
-        body.add_child(self.render_color_grid());
+        body.add_child(self.render_color_grid(appearance));
 
         // Glyph field
         body.add_child(
@@ -564,19 +603,20 @@ impl View for PinProjectDialog {
                 .finish(),
         );
         let glyph_field = ConstrainedBox::new(
-            Container::new(ChildView::new(&self.glyph_editor).finish())
-                .with_padding_left(8.)
-                .with_padding_right(8.)
-                .with_padding_top(6.)
-                .with_padding_bottom(6.)
-                .with_background(internal_colors::fg_overlay_1(theme))
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-                .with_border(
-                    Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)),
-                )
-                .finish(),
+            Container::new(
+                warpui::elements::Align::new(ChildView::new(&self.glyph_editor).finish())
+                    .left()
+                    .finish(),
+            )
+            .with_padding_left(10.)
+            .with_padding_right(10.)
+            .with_background(internal_colors::fg_overlay_1(theme))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+            .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)))
+            .finish(),
         )
-        .with_width(72.)
+        .with_width(GLYPH_FIELD_WIDTH)
+        .with_height(FIELD_HEIGHT)
         .finish();
         body.add_child(glyph_field);
 

@@ -38,26 +38,33 @@ use crate::workspace::rail::{RailProject, RailProjectsModel};
 use crate::workspace::view::Workspace;
 
 /// Total horizontal footprint of the rail. Fixed; not resizable in D1.
-const RAIL_WIDTH: f32 = 42.;
+const RAIL_WIDTH: f32 = 48.;
 /// Size of each rail item's tile (the rounded square that holds the glyph).
-const RAIL_ITEM_SIZE: f32 = 28.;
+const RAIL_ITEM_SIZE: f32 = 32.;
 /// Padding from the top/bottom of the rail to the first/last item.
-const RAIL_VERTICAL_PADDING: f32 = 6.;
+const RAIL_VERTICAL_PADDING: f32 = 8.;
+/// Vertical spacing between rail tiles. Drop-target gaps (only present
+/// between items when a drag is in flight) layer on top of this spacing.
+const RAIL_ITEM_VERTICAL_SPACING: f32 = 4.;
 /// Corner radius for rail item tiles.
-const RAIL_ITEM_RADIUS: f32 = 6.;
+const RAIL_ITEM_RADIUS: f32 = 8.;
 /// Width of the leading accent bar shown on the active item.
-const RAIL_ACCENT_BAR_WIDTH: f32 = 2.;
+const RAIL_ACCENT_BAR_WIDTH: f32 = 3.;
 /// Height of the leading accent bar (slightly shorter than the tile so it
 /// reads as an indicator rather than a full edge).
-const RAIL_ACCENT_BAR_HEIGHT: f32 = 16.;
+const RAIL_ACCENT_BAR_HEIGHT: f32 = 20.;
+/// Horizontal gap between the leading accent bar (or its placeholder) and
+/// the tile.
+const RAIL_ACCENT_BAR_GAP: f32 = 3.;
 /// Font size used for the single-character glyph centered in each tile.
-const RAIL_GLYPH_FONT_SIZE: f32 = 14.;
+const RAIL_GLYPH_FONT_SIZE: f32 = 15.;
 /// Opacity (0-100) applied to the tinted tile background of an inactive item.
 const RAIL_INACTIVE_TILE_OPACITY: u8 = 35;
 /// Opacity applied to the tinted tile background of the active item.
-const RAIL_ACTIVE_TILE_OPACITY: u8 = 75;
-/// Opacity applied when an inactive tile is hovered.
-const RAIL_HOVER_TILE_OPACITY: u8 = 55;
+const RAIL_ACTIVE_TILE_OPACITY: u8 = 90;
+/// Opacity applied when an inactive tile is hovered. Wide gap from inactive
+/// (35) so the hover state is visually unambiguous on its own.
+const RAIL_HOVER_TILE_OPACITY: u8 = 75;
 /// Fallback color used when a project's `color` string fails to parse.
 const RAIL_FALLBACK_COLOR: ColorU = ColorU {
     r: 154,
@@ -174,7 +181,7 @@ pub fn render_rail(workspace: &Workspace, app: &AppContext) -> Box<dyn Element> 
     let mut column = Flex::column()
         .with_main_axis_size(MainAxisSize::Max)
         .with_cross_axis_alignment(CrossAxisAlignment::Center)
-        .with_spacing(0.);
+        .with_spacing(RAIL_ITEM_VERTICAL_SPACING);
 
     // Inbox is always the first item and represents the "no active project"
     // state. Clicking dispatches SwitchActiveProject { project_path: None }.
@@ -340,9 +347,9 @@ fn render_rail_item(
             // Active/hovered: full-strength foreground.
             main_text.into()
         } else {
-            // Inactive: ~60% opacity glyph for the muted look called for in
-            // the visual spec.
-            with_alpha_pct(main_text.into(), 60)
+            // Inactive: ~70% glyph alpha — muted but still legible against
+            // the slightly darker tinted tile background.
+            with_alpha_pct(main_text.into(), 70)
         };
 
         let glyph_element = Text::new_inline(
@@ -417,7 +424,7 @@ fn render_rail_item(
         // remaining space. Using a row keeps everything in normal flow.
         Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(2.)
+            .with_spacing(RAIL_ACCENT_BAR_GAP)
             .with_child(accent_bar)
             .with_child(tile)
             .finish()
@@ -430,7 +437,7 @@ fn render_rail_item(
             .finish();
         Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(2.)
+            .with_spacing(RAIL_ACCENT_BAR_GAP)
             .with_child(spacer)
             .with_child(tile)
             .finish()
@@ -542,32 +549,42 @@ fn render_drop_target_gap(
 /// Render the trailing `+` button. Clicking it dispatches
 /// `WorkspaceAction::OpenPinProjectDialog { existing: None }` (Task D5),
 /// which opens the "Pin a project" dialog in pin-new mode. Drawn as a
-/// slightly-smaller square with a translucent border that brightens on hover.
+/// slightly-smaller dashed-style square that fills with a subtle overlay
+/// on hover so the affordance reads as interactive without competing with
+/// pinned tiles.
 fn render_plus_button(appearance: &Appearance, theme: &WarpTheme) -> Box<dyn Element> {
-    let border_fill = internal_colors::fg_overlay_3(theme);
+    let border_fill_resting = internal_colors::fg_overlay_3(theme);
+    let border_fill_hover = internal_colors::fg_overlay_4(theme);
+    let hover_bg = internal_colors::fg_overlay_2(theme);
     let main_text = theme.main_text_color(theme.background());
     let font_family = appearance.ui_font_family();
 
     let mouse_state = MouseStateHandle::default();
     let tile = Hoverable::new(mouse_state, move |hover| {
-        // Glyph is full-strength on hover; otherwise muted to ~70% so the
-        // button reads as a passive affordance like the rail tiles.
-        let glyph_color = if hover.is_hovered() {
+        let hovered = hover.is_hovered();
+        let glyph_color = if hovered {
             main_text.into()
         } else {
             with_alpha_pct(main_text.into(), 70)
         };
-        let plus = Text::new_inline("+".to_string(), font_family, RAIL_GLYPH_FONT_SIZE)
+        let plus = Text::new_inline("+".to_string(), font_family, RAIL_GLYPH_FONT_SIZE + 1.)
             .with_color(glyph_color)
             .finish();
         let inner = ConstrainedBox::new(Align::new(plus).finish())
             .with_width(RAIL_ITEM_SIZE - 4.)
             .with_height(RAIL_ITEM_SIZE - 4.)
             .finish();
-        Container::new(inner)
-            .with_border(Border::all(1.).with_border_fill(border_fill))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(RAIL_ITEM_RADIUS)))
-            .finish()
+        let mut tile = Container::new(inner)
+            .with_border(Border::all(1.).with_border_fill(if hovered {
+                border_fill_hover.clone()
+            } else {
+                border_fill_resting.clone()
+            }))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(RAIL_ITEM_RADIUS)));
+        if hovered {
+            tile = tile.with_background(hover_bg.clone());
+        }
+        tile.finish()
     })
     .on_mouse_down(|ctx, _, _| {
         ctx.dispatch_typed_action(WorkspaceAction::OpenPinProjectDialog { existing: None });
