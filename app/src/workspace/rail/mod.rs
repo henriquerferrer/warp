@@ -150,6 +150,36 @@ impl RailProjectsModel {
         }
     }
 
+    pub fn reorder(&mut self, path: &str, new_position: i32, ctx: &mut ModelContext<Self>) {
+        if !self.pinned.contains_key(path) {
+            return;
+        }
+
+        // Pull current ordering, move the target, repack densely from 0.
+        let mut ordered: Vec<String> = {
+            let mut v: Vec<&RailProject> = self.pinned.values().collect();
+            v.sort_by_key(|p| p.rail_position);
+            v.into_iter().map(|p| p.path.clone()).collect()
+        };
+
+        let from = ordered.iter().position(|p| p == path).unwrap();
+        let item = ordered.remove(from);
+        let target = (new_position as usize).min(ordered.len());
+        ordered.insert(target, item);
+
+        for (i, p) in ordered.iter().enumerate() {
+            let snapshot = if let Some(rp) = self.pinned.get_mut(p) {
+                rp.rail_position = i as i32;
+                rp.clone()
+            } else {
+                continue;
+            };
+            self.emit_save(&snapshot);
+        }
+
+        ctx.emit(RailProjectEvent::Reordered);
+    }
+
     fn next_rail_position(&self) -> i32 {
         self.pinned
             .values()
