@@ -48,6 +48,9 @@ pub enum RailTelemetryEvent {
     ProjectRecolored {
         path: String,
     },
+    ProjectGlyphChanged {
+        path: String,
+    },
     ProjectReordered {
         path: String,
     },

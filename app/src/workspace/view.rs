@@ -890,6 +890,37 @@ pub struct TransferredTab {
     pub is_right_panel_maximized: bool,
 }
 
+/// Phase G: rail "move tab to project" suggestion suppression state.
+///
+/// Two disjoint collections, one per suppression kind, so checks are
+/// straightforward and no sentinel values are needed:
+///
+/// - `broad` — tabs the user has explicitly opted out of *all* future
+///   suggestions for (via the toast's "Don't suggest for this tab" link).
+/// - `per_target` — `(tab_id, target_project_path)` pairs auto-debounced
+///   after a toast was shown, so repeated cwd changes resolving to the same
+///   target don't re-trigger the suggestion.
+#[derive(Default)]
+struct MoveSuggestionSuppressions {
+    broad: HashSet<EntityId>,
+    per_target: HashSet<(EntityId, String)>,
+}
+
+impl MoveSuggestionSuppressions {
+    fn is_suppressed(&self, tab_id: EntityId, target: &str) -> bool {
+        self.broad.contains(&tab_id)
+            || self.per_target.contains(&(tab_id, target.to_string()))
+    }
+
+    fn suppress_broad(&mut self, tab_id: EntityId) {
+        self.broad.insert(tab_id);
+    }
+
+    fn debounce_per_target(&mut self, tab_id: EntityId, target: String) {
+        self.per_target.insert((tab_id, target));
+    }
+}
+
 pub struct Workspace {
     window_id: WindowId,
     tabs: Vec<TabData>,
@@ -1062,11 +1093,9 @@ pub struct Workspace {
     /// `DraggableState`s keyed by project path and the current drop-target
     /// hover index. Read by the rail renderer; no other surface touches it.
     rail_view_state: crate::workspace::rail::view::RailViewState,
-    /// Phase G: `(tab_id, target_project_path)` pairs the user has chosen to
-    /// suppress move suggestions for. `(tab_id, "")` means "suppress all
-    /// targets for this tab" — the broad-suppress shortcut produced by the
-    /// toast's "Don't suggest for this tab" link.
-    move_suggestion_suppressions: HashSet<(EntityId, String)>,
+    /// Phase G: rail "move tab to project" suggestion suppression state.
+    /// See `MoveSuggestionSuppressions` for the broad vs per-target split.
+    move_suggestion_suppressions: MoveSuggestionSuppressions,
 }
 
 impl Workspace {
@@ -3324,7 +3353,7 @@ impl Workspace {
             active_project_path: None,
             last_active_tab_by_project: HashMap::new(),
             rail_view_state: Default::default(),
-            move_suggestion_suppressions: HashSet::new(),
+            move_suggestion_suppressions: MoveSuggestionSuppressions::default(),
         };
 
         ws.configure_new_workspace(workspace_setting, ctx);
@@ -20247,7 +20276,7 @@ impl Workspace {
 
     // ---- Project rail action handlers (Task C2) ---------------------------
     //
-    // The five rail-mutation handlers (PinProject, UnpinProject, RenameProject,
+    // The six rail-mutation handlers (PinProject, UnpinProject, RenameProject,
     // RecolorProject, SetProjectGlyph, ReorderProject) call into the
     // `RailProjectsModel` singleton. Switch/Move/Suppress are stubs filled out
     // in Phases E and G.
@@ -20431,7 +20460,7 @@ impl Workspace {
         ctx: &mut ViewContext<Self>,
     ) {
         RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
-            model.reorder(&path, new_position, ctx);
+            let _ = model.reorder(&path, new_position, ctx);
         });
     }
 
@@ -20473,11 +20502,7 @@ impl Workspace {
 
     fn suppress_move_suggestion(&mut self, tab_id: i32) {
         let tab_id = EntityId::from_usize(tab_id as usize);
-        // Broad-suppress: future suggestions for this tab in any target are
-        // silenced. The empty-string second component is the sentinel used
-        // when checking suppressions in `handle_pane_cwd_change`.
-        self.move_suggestion_suppressions
-            .insert((tab_id, String::new()));
+        self.move_suggestion_suppressions.suppress_broad(tab_id);
         crate::workspace::rail::telemetry::emit(
             crate::workspace::rail::telemetry::RailTelemetryEvent::MoveSuggestionDismissed,
         );
@@ -20517,15 +20542,10 @@ impl Workspace {
             return;
         };
 
-        // Debounce: respect both per-target and broad-suppress entries.
-        let suppressed_for_any = self
+        if self
             .move_suggestion_suppressions
-            .iter()
-            .any(|(t, target)| *t == tab_id && target.is_empty());
-        let suppressed_for_target = self
-            .move_suggestion_suppressions
-            .contains(&(tab_id, target_path.clone()));
-        if suppressed_for_any || suppressed_for_target {
+            .is_suppressed(tab_id, &target_path)
+        {
             return;
         }
 
@@ -20533,7 +20553,7 @@ impl Workspace {
         // project don't re-trigger the toast until the user dismisses or
         // explicitly re-enters the directory after suppression resets.
         self.move_suggestion_suppressions
-            .insert((tab_id, target_path.clone()));
+            .debounce_per_target(tab_id, target_path.clone());
 
         self.push_move_to_project_toast(tab_id, target_path, ctx);
     }

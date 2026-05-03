@@ -156,11 +156,7 @@ impl RailProjectsModel {
             p.glyph = new_glyph;
             let snapshot = p.clone();
             self.emit_save(&snapshot);
-            // Glyph changes ride the same `ProjectRecolored` family of cosmetic
-            // mutations from a metrics standpoint. The current event surface
-            // doesn't carve out a separate "glyph changed" variant; reuse
-            // `ProjectRecolored` here to avoid a one-off variant just for this.
-            telemetry::emit(telemetry::RailTelemetryEvent::ProjectRecolored {
+            telemetry::emit(telemetry::RailTelemetryEvent::ProjectGlyphChanged {
                 path: path.to_string(),
             });
             ctx.emit(RailProjectEvent::Updated {
@@ -169,23 +165,32 @@ impl RailProjectsModel {
         }
     }
 
-    pub fn reorder(&mut self, path: &str, new_position: i32, ctx: &mut ModelContext<Self>) {
+    /// Move `path` to `new_position`. Returns `true` if the order actually
+    /// changed; `false` if the call was a no-op (path not pinned, or the
+    /// requested position resolved to the path's existing position after
+    /// clamping). Callers that care about distinguishing a real reorder from
+    /// a no-op (e.g., to skip persistence churn or telemetry) should observe
+    /// the return value.
+    pub fn reorder(&mut self, path: &str, new_position: i32, ctx: &mut ModelContext<Self>) -> bool {
         if !self.pinned.contains_key(path) {
-            return;
+            return false;
         }
 
-        // Pull current ordering, move the target, repack densely from 0.
+        // Pull current ordering, decide if the move is a real change.
         let mut ordered: Vec<String> = {
             let mut v: Vec<&RailProject> = self.pinned.values().collect();
             v.sort_by_key(|p| p.rail_position);
             v.into_iter().map(|p| p.path.clone()).collect()
         };
-
         let from = ordered.iter().position(|p| p == path).unwrap();
-        let item = ordered.remove(from);
-        let target = (new_position as usize).min(ordered.len());
-        ordered.insert(target, item);
+        let target = (new_position as usize).min(ordered.len().saturating_sub(1));
+        if from == target {
+            return false;
+        }
 
+        // Repack densely from 0 after the move.
+        let item = ordered.remove(from);
+        ordered.insert(target, item);
         for (i, p) in ordered.iter().enumerate() {
             let snapshot = if let Some(rp) = self.pinned.get_mut(p) {
                 rp.rail_position = i as i32;
@@ -200,29 +205,20 @@ impl RailProjectsModel {
             path: path.to_string(),
         });
         ctx.emit(RailProjectEvent::Reordered);
+        true
     }
 
     /// Return the path of the pinned project whose primary directory is the longest
-    /// path prefix of `cwd`. Ties broken by ascending `rail_position`.
+    /// path prefix of `cwd`. Distinct pinned paths can never share an equal length
+    /// while both being prefixes of the same `cwd` (they'd have to be the same
+    /// string), so longest-prefix-wins has no ties to break.
     pub fn match_pinned_project_for_path(&self, cwd: &str) -> Option<String> {
         let cwd_path = std::path::Path::new(cwd);
-        let mut best: Option<&RailProject> = None;
-        for p in self.pinned.values() {
-            if cwd_path.starts_with(&p.path) {
-                match best {
-                    None => best = Some(p),
-                    Some(current)
-                        if p.path.len() > current.path.len()
-                            || (p.path.len() == current.path.len()
-                                && p.rail_position < current.rail_position) =>
-                    {
-                        best = Some(p)
-                    }
-                    _ => {}
-                }
-            }
-        }
-        best.map(|p| p.path.clone())
+        self.pinned
+            .values()
+            .filter(|p| cwd_path.starts_with(&p.path))
+            .max_by_key(|p| p.path.len())
+            .map(|p| p.path.clone())
     }
 
     fn next_rail_position(&self) -> i32 {
