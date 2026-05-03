@@ -363,7 +363,7 @@ fn render_rail_item(
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(RAIL_ITEM_RADIUS)))
             .finish()
     })
-    .on_click(move |ctx, _, _| {
+    .on_mouse_down(move |ctx, _, _| {
         ctx.dispatch_typed_action(action.clone());
     })
     .with_cursor(Cursor::PointingHand);
