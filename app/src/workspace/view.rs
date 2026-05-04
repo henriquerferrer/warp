@@ -94,6 +94,10 @@ use crate::ui_components::red_notification_dot::RedNotificationDot;
 #[cfg(feature = "local_fs")]
 use crate::util::file::external_editor::settings::OpenConversationPreference;
 use crate::workspace::bonus_grant_notification_model::BonusGrantNotificationEvent;
+use crate::workspace::rail::pin_dialog::{
+    PinProjectDialog, PinProjectDialogEvent, PIN_DIALOG_HEIGHT, PIN_DIALOG_WIDTH,
+};
+use crate::workspace::rail::RailProjectsModel;
 use crate::workspace::toast_stack::ToastStack;
 use crate::workspace::view::global_search::view::GlobalSearchEntryFocus;
 use crate::workspace::view::left_panel::{
@@ -345,7 +349,6 @@ use crate::util::bindings::{
 use crate::util::links;
 use crate::util::traffic_lights::{traffic_light_data, TrafficLightMouseStates, TrafficLightSide};
 use crate::util::truncation::truncate_from_end;
-#[cfg(target_family = "wasm")]
 use crate::view_components::action_button::ActionButton;
 use crate::view_components::callout_bubble::{
     render_callout_bubble, CalloutArrowDirection, CalloutArrowPosition, CalloutBubbleConfig,
@@ -414,7 +417,7 @@ use crate::editor::{
 use crate::persistence::ModelEvent;
 
 use super::action::{
-    InitContent, RestoreConversationLayout, TabContextMenuAnchor,
+    InitContent, RailProjectEdit, RestoreConversationLayout, TabContextMenuAnchor,
     VerticalTabsPaneContextMenuTarget, WorkspaceAction,
 };
 use super::close_session_confirmation_dialog::{
@@ -887,6 +890,37 @@ pub struct TransferredTab {
     pub is_right_panel_maximized: bool,
 }
 
+/// Phase G: rail "move tab to project" suggestion suppression state.
+///
+/// Two disjoint collections, one per suppression kind, so checks are
+/// straightforward and no sentinel values are needed:
+///
+/// - `broad` — tabs the user has explicitly opted out of *all* future
+///   suggestions for (via the toast's "Don't suggest for this tab" link).
+/// - `per_target` — `(tab_id, target_project_path)` pairs auto-debounced
+///   after a toast was shown, so repeated cwd changes resolving to the same
+///   target don't re-trigger the suggestion.
+#[derive(Default)]
+struct MoveSuggestionSuppressions {
+    broad: HashSet<EntityId>,
+    per_target: HashSet<(EntityId, String)>,
+}
+
+impl MoveSuggestionSuppressions {
+    fn is_suppressed(&self, tab_id: EntityId, target: &str) -> bool {
+        self.broad.contains(&tab_id)
+            || self.per_target.contains(&(tab_id, target.to_string()))
+    }
+
+    fn suppress_broad(&mut self, tab_id: EntityId) {
+        self.broad.insert(tab_id);
+    }
+
+    fn debounce_per_target(&mut self, tab_id: EntityId, target: String) {
+        self.per_target.insert((tab_id, target));
+    }
+}
+
 pub struct Workspace {
     window_id: WindowId,
     tabs: Vec<TabData>,
@@ -963,6 +997,15 @@ pub struct Workspace {
     header_toolbar_editor_modal: ViewHandle<HeaderToolbarEditorModal>,
     header_toolbar_context_menu: ViewHandle<Menu<WorkspaceAction>>,
     show_header_toolbar_context_menu: Option<Vector2F>,
+    /// Right-click context menu for rail items (Task D3). `Some((path, pos))`
+    /// when open; `path` identifies the project the menu acts on, `pos` is
+    /// the screen position of the click used to anchor the popup.
+    rail_context_menu: ViewHandle<Menu<WorkspaceAction>>,
+    show_rail_context_menu: Option<(String, Vector2F)>,
+    /// "Pin a project" dialog (Task D5). Opened from the rail's `+` button
+    /// for new pins, or from the rail's right-click menu (Rename / Change
+    /// color / Change glyph) with prefilled fields.
+    pin_project_dialog: ModalViewState<Modal<PinProjectDialog>>,
     theme_creator_modal: ViewHandle<ThemeCreatorModal>,
     theme_deletion_modal: ViewHandle<ThemeDeletionModal>,
     suggested_agent_mode_workflow_modal: ViewHandle<SuggestedAgentModeWorkflowModal>,
@@ -1037,11 +1080,88 @@ pub struct Workspace {
     tab_config_action_sidecar_item: Option<SidecarItemKind>,
     tab_config_action_sidecar_mouse_states: crate::tab_configs::action_sidecar::SidecarMouseStates,
     remove_tab_config_confirmation_dialog: ViewHandle<RemoveTabConfigConfirmationDialog>,
+    /// Path of the active project, or `None` for the global "Inbox" view. The rail
+    /// reads this to decide which item shows the active accent. Phase E will
+    /// actually filter the tab list by this value; D1 only renders.
+    active_project_path: Option<String>,
+    /// Most-recently-focused tab (by pane-group `EntityId`) for each project key
+    /// in this window. Key: `Option<String>` = project_path; `None` = Inbox.
+    /// In-memory only — not persisted; on startup it's empty and the first
+    /// switch into a project falls back to "first tab in project" behavior.
+    last_active_tab_by_project: HashMap<Option<String>, EntityId>,
+    /// Rail-local transient state for drag-to-reorder (Task D4): cached
+    /// `DraggableState`s keyed by project path and the current drop-target
+    /// hover index. Read by the rail renderer; no other surface touches it.
+    rail_view_state: crate::workspace::rail::view::RailViewState,
+    /// Phase G: rail "move tab to project" suggestion suppression state.
+    /// See `MoveSuggestionSuppressions` for the broad vs per-target split.
+    move_suggestion_suppressions: MoveSuggestionSuppressions,
 }
 
 impl Workspace {
     pub fn is_drag_preview_workspace(&self) -> bool {
         self.is_drag_preview_workspace
+    }
+
+    /// Path of the active project, or `None` when the global "Inbox" view is
+    /// selected. Read by the projects rail to decide which item shows the
+    /// active accent.
+    pub fn active_project_path(&self) -> Option<&str> {
+        self.active_project_path.as_deref()
+    }
+
+    /// Returns `(storage_index, &TabData)` pairs for tabs visible under the
+    /// active project. Used by the top tab bar to render only tabs belonging
+    /// to the currently selected rail project; tabs in other projects stay
+    /// in `self.tabs` (their processes keep running) but are hidden.
+    pub fn visible_tabs(&self) -> Vec<(usize, &TabData)> {
+        let active = self.active_project_path.as_deref();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.is_visible_in(active))
+            .collect()
+    }
+
+    /// Number of tabs belonging to the given project (None = Inbox).
+    pub fn tab_count_for_project(&self, project_path: Option<&str>) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| t.project_path() == project_path)
+            .count()
+    }
+
+    /// Convert a visible-position index (as rendered by the top tab bar) to
+    /// the underlying storage index in `self.tabs`. Returns `None` if
+    /// `visible_index` is out of range for the active project.
+    pub fn visible_to_storage_index(&self, visible_index: usize) -> Option<usize> {
+        self.visible_tabs().get(visible_index).map(|(idx, _)| *idx)
+    }
+
+    /// Convert a storage index to its visible-position index in the current
+    /// active project. Returns `None` if the tab at `storage_index` doesn't
+    /// belong to the active project (i.e. it's hidden from the top bar).
+    pub fn storage_to_visible_index(&self, storage_index: usize) -> Option<usize> {
+        let active = self.active_project_path.as_deref();
+        let tab = self.tabs.get(storage_index)?;
+        if !tab.is_visible_in(active) {
+            return None;
+        }
+        // Count how many visible tabs precede (and include) this one, then
+        // subtract 1 to convert from count to 0-based index.
+        self.tabs
+            .iter()
+            .take(storage_index + 1)
+            .filter(|t| t.is_visible_in(active))
+            .count()
+            .checked_sub(1)
+    }
+
+    /// Rail-local transient drag state (Task D4). Read by the rail renderer
+    /// to set up `Draggable` callbacks and to drive the drop-indicator
+    /// highlight; not touched by any other surface.
+    pub fn rail_view_state(&self) -> &crate::workspace::rail::view::RailViewState {
+        &self.rail_view_state
     }
 
     fn tab_rename_editor_font_size(ctx: &AppContext, appearance: &Appearance) -> f32 {
@@ -1896,6 +2016,45 @@ impl Workspace {
         ModalViewState::new(modal)
     }
 
+    /// Build the "Pin a project" dialog (Task D5). Modeled after
+    /// `build_new_worktree_modal`: a body view that renders its own header
+    /// wrapped in a `Modal` with no built-in title.
+    fn build_pin_project_dialog(
+        ctx: &mut ViewContext<Self>,
+    ) -> ModalViewState<Modal<PinProjectDialog>> {
+        let body = ctx.add_typed_action_view(PinProjectDialog::new);
+        ctx.subscribe_to_view(&body, |me, _, event, ctx| {
+            me.handle_pin_project_dialog_event(event, ctx);
+        });
+        let modal = ctx.add_typed_action_view(|ctx| {
+            Modal::new(None, body, ctx)
+                .with_modal_style(UiComponentStyles {
+                    width: Some(PIN_DIALOG_WIDTH),
+                    height: Some(PIN_DIALOG_HEIGHT),
+                    ..Default::default()
+                })
+                .with_body_style(UiComponentStyles {
+                    padding: Some(Coords {
+                        top: 0.,
+                        bottom: 0.,
+                        left: 0.,
+                        right: 0.,
+                    }),
+                    height: Some(PIN_DIALOG_HEIGHT),
+                    background: Some(ElementFill::None),
+                    ..Default::default()
+                })
+        });
+        ctx.subscribe_to_view(&modal, |me, _, event, ctx| {
+            // The Modal-level event is just `Close` (Esc handled at this
+            // level). Route to the same close path as the body's Close event.
+            match event {
+                ModalEvent::Close => me.close_pin_project_dialog(ctx),
+            }
+        });
+        ModalViewState::new(modal)
+    }
+
     fn build_remove_tab_config_confirmation_dialog(
         ctx: &mut ViewContext<Self>,
     ) -> ViewHandle<RemoveTabConfigConfirmationDialog> {
@@ -2674,6 +2833,7 @@ impl Workspace {
 
         let tab_config_params_modal = Self::build_tab_config_params_modal(ctx);
         let new_worktree_modal = Self::build_new_worktree_modal(ctx);
+        let pin_project_dialog = Self::build_pin_project_dialog(ctx);
 
         let session_config_modal = Self::build_session_config_modal(ctx);
 
@@ -2700,6 +2860,28 @@ impl Workspace {
 
         let working_directories_model =
             ctx.add_model(|_| pane_group::WorkingDirectoriesModel::new());
+
+        // Phase G: subscribe to cwd-change events from the pane group's
+        // `WorkingDirectoriesModel`. When the focused terminal in a pane
+        // group changes its repo (or CDs into a different one), dispatch
+        // `HandlePaneCwdChange` so the workspace can decide whether to
+        // surface a "move to project" toast.
+        ctx.subscribe_to_model(
+            &working_directories_model,
+            |_me, _, event, ctx| {
+                if let pane_group::WorkingDirectoriesEvent::FocusedRepoChanged {
+                    pane_group_id,
+                    focused_repo: Some(repo),
+                    ..
+                } = event
+                {
+                    ctx.dispatch_typed_action(&WorkspaceAction::HandlePaneCwdChange {
+                        pane_id: *pane_group_id,
+                        new_cwd: repo.to_string_lossy().into_owned(),
+                    });
+                }
+            },
+        );
 
         let left_panel_views = Self::compute_left_panel_views(ctx);
 
@@ -3076,6 +3258,7 @@ impl Workspace {
             show_session_config_tab_config_chip: false,
             pending_session_config_tab_config_chip_tutorial: None,
             new_worktree_modal,
+            pin_project_dialog,
             close_session_confirmation_dialog,
             rewind_confirmation_dialog,
             delete_conversation_confirmation_dialog,
@@ -3108,6 +3291,8 @@ impl Workspace {
             header_toolbar_editor_modal: Self::build_header_toolbar_editor_modal(ctx),
             header_toolbar_context_menu: Self::build_header_toolbar_context_menu(ctx),
             show_header_toolbar_context_menu: None,
+            rail_context_menu: Self::build_rail_context_menu(ctx),
+            show_rail_context_menu: None,
             is_user_menu_open: false,
             tab_bar_pinned_by_popup: false,
             user_menu,
@@ -3165,6 +3350,10 @@ impl Workspace {
             tab_config_action_sidecar_mouse_states: Default::default(),
             remove_tab_config_confirmation_dialog:
                 Self::build_remove_tab_config_confirmation_dialog(ctx),
+            active_project_path: None,
+            last_active_tab_by_project: HashMap::new(),
+            rail_view_state: Default::default(),
+            move_suggestion_suppressions: MoveSuggestionSuppressions::default(),
         };
 
         ws.configure_new_workspace(workspace_setting, ctx);
@@ -3553,6 +3742,7 @@ impl Workspace {
             } => {
                 let active_tab_index = window_snapshot.active_tab_index;
                 let restored_left_panel_open = window_snapshot.left_panel_open;
+                self.active_project_path = window_snapshot.active_project_path.clone();
 
                 window_snapshot
                     .tabs
@@ -3569,6 +3759,7 @@ impl Workspace {
                         self.tabs[tab_index].default_directory_color =
                             saved_tab.default_directory_color;
                         self.tabs[tab_index].selected_color = saved_tab.selected_color;
+                        self.tabs[tab_index].set_project_path(saved_tab.project_path.clone());
 
                         let pane_group = self.tabs[tab_index].pane_group.clone();
 
@@ -3937,7 +4128,9 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
-        self.tabs.push(TabData::new(new_pane_group));
+        let mut new_tab = TabData::new(new_pane_group);
+        new_tab.set_project_path(self.active_project_path.clone());
+        self.tabs.push(new_tab);
         self.activate_tab_internal(self.tab_count() - 1, ctx);
     }
 
@@ -4032,7 +4225,9 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
-        self.tabs.push(TabData::new(new_pane_group.clone()));
+        let mut new_tab = TabData::new(new_pane_group.clone());
+        new_tab.set_project_path(self.active_project_path.clone());
+        self.tabs.push(new_tab);
         let new_tab_index = self.tab_count() - 1;
         self.activate_tab_internal(new_tab_index, ctx);
 
@@ -4950,6 +5145,15 @@ impl Workspace {
             index
         };
 
+        // Remember this tab as the most-recently-focused tab for its project
+        // so a later `SwitchActiveProject` can restore the right tab. Keyed by
+        // project_path (None = Inbox) → pane-group `EntityId` (stable across
+        // index shifts when other tabs close).
+        if let Some(tab) = self.tabs.get(index) {
+            self.last_active_tab_by_project
+                .insert(tab.project_path().map(String::from), tab.pane_group.id());
+        }
+
         self.active_tab_index = index;
 
         if self.vertical_tabs_panel_open
@@ -5581,6 +5785,19 @@ impl Workspace {
         ctx.subscribe_to_view(&menu, |me, _, event, ctx| {
             if let MenuEvent::Close { .. } = event {
                 me.show_header_toolbar_context_menu = None;
+                ctx.notify();
+            }
+        });
+        menu
+    }
+
+    fn build_rail_context_menu(
+        ctx: &mut ViewContext<Self>,
+    ) -> ViewHandle<Menu<WorkspaceAction>> {
+        let menu = ctx.add_typed_action_view(|_| Menu::new().with_drop_shadow());
+        ctx.subscribe_to_view(&menu, |me, _, event, ctx| {
+            if let MenuEvent::Close { .. } = event {
+                me.show_rail_context_menu = None;
                 ctx.notify();
             }
         });
@@ -6554,6 +6771,115 @@ impl Workspace {
         });
         self.show_tab_right_click_menu = Some((tab_index, TabContextMenuAnchor::Pointer(position)));
         ctx.focus(&self.tab_right_click_menu);
+        ctx.notify();
+    }
+
+    /// Open the right-click context menu for a rail item (Task D3).
+    ///
+    /// If the menu is already open, this closes it (toggle behavior). The
+    /// menu's items are built from the current rail-position of the project
+    /// at `path`: Move up is disabled when already at position 0, Move down
+    /// when already last, etc.
+    ///
+    /// Rename / Change color / Change glyph are stubbed in D3: they dispatch
+    /// the underlying action with placeholder values to keep scope contained.
+    /// D5's pin dialog is the natural place to share UI for those affordances.
+    pub fn toggle_rail_context_menu(
+        &mut self,
+        path: String,
+        position: Vector2F,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if self.show_rail_context_menu.is_some() {
+            self.show_rail_context_menu = None;
+            ctx.notify();
+            return;
+        }
+
+        let Some(project) = RailProjectsModel::as_ref(ctx).get(&path).cloned() else {
+            log::warn!("Tried to open rail context menu for unknown project: {path}");
+            return;
+        };
+
+        let pinned = RailProjectsModel::as_ref(ctx).pinned_projects();
+        let last_index = pinned.len().saturating_sub(1) as i32;
+        let current_position = project.rail_position;
+
+        let mut items = Vec::new();
+
+        // Rename / Change color / Change glyph — D5: route all three through
+        // the shared "Pin a project" dialog with the existing fields
+        // pre-populated. The dialog's path field is locked in edit mode and
+        // the confirm button submits whichever fields actually changed.
+        let edit_payload = RailProjectEdit {
+            path: project.path.clone(),
+            name: project.name.clone(),
+            color: project.color.clone(),
+            glyph: project.glyph.clone(),
+        };
+
+        items.push(
+            MenuItemFields::new("Rename")
+                .with_on_select_action(WorkspaceAction::OpenPinProjectDialog {
+                    existing: Some(edit_payload.clone()),
+                })
+                .into_item(),
+        );
+
+        items.push(
+            MenuItemFields::new("Change color")
+                .with_on_select_action(WorkspaceAction::OpenPinProjectDialog {
+                    existing: Some(edit_payload.clone()),
+                })
+                .into_item(),
+        );
+
+        items.push(
+            MenuItemFields::new("Change glyph")
+                .with_on_select_action(WorkspaceAction::OpenPinProjectDialog {
+                    existing: Some(edit_payload),
+                })
+                .into_item(),
+        );
+
+        // Move up — disabled at position 0, otherwise current - 1.
+        let move_up_position = (current_position - 1).max(0);
+        let mut move_up = MenuItemFields::new("Move up");
+        if current_position <= 0 {
+            move_up = move_up.with_disabled(true);
+        } else {
+            move_up = move_up.with_on_select_action(WorkspaceAction::ReorderProject {
+                path: path.clone(),
+                new_position: move_up_position,
+            });
+        }
+        items.push(move_up.into_item());
+
+        // Move down — disabled at last position, otherwise current + 1.
+        let move_down_position = current_position + 1;
+        let mut move_down = MenuItemFields::new("Move down");
+        if current_position >= last_index {
+            move_down = move_down.with_disabled(true);
+        } else {
+            move_down = move_down.with_on_select_action(WorkspaceAction::ReorderProject {
+                path: path.clone(),
+                new_position: move_down_position,
+            });
+        }
+        items.push(move_down.into_item());
+
+        // Unpin — D3 dispatches directly. D5 may add a confirmation dialog
+        // when the project still has tabs in any window (per spec).
+        items.push(
+            MenuItemFields::new("Unpin")
+                .with_on_select_action(WorkspaceAction::UnpinProject { path: path.clone() })
+                .into_item(),
+        );
+
+        self.rail_context_menu
+            .update(ctx, |menu, view_ctx| menu.set_items(items, view_ctx));
+        self.show_rail_context_menu = Some((path, position));
+        ctx.focus(&self.rail_context_menu);
         ctx.notify();
     }
 
@@ -9151,6 +9477,122 @@ impl Workspace {
         ctx.notify();
     }
 
+    /// Handle events emitted by the pin-project dialog body view (Task D5).
+    fn handle_pin_project_dialog_event(
+        &mut self,
+        event: &PinProjectDialogEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        match event {
+            PinProjectDialogEvent::Close => self.close_pin_project_dialog(ctx),
+            PinProjectDialogEvent::PickDirectory => {
+                ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenPinProjectDirectoryPicker);
+            }
+            PinProjectDialogEvent::Submit {
+                original_path,
+                path,
+                name,
+                color,
+                glyph,
+            } => {
+                self.close_pin_project_dialog(ctx);
+                if let Some(orig) = original_path {
+                    // Edit existing pinned project. Dispatch only the
+                    // mutators whose values actually changed so we don't
+                    // emit redundant `Updated` events.
+                    let current = RailProjectsModel::as_ref(ctx).get(orig).cloned();
+                    let path = orig.clone();
+                    if let Some(current) = current {
+                        if current.name != *name {
+                            self.handle_action(
+                                &WorkspaceAction::RenameProject {
+                                    path: path.clone(),
+                                    new_name: name.clone(),
+                                },
+                                ctx,
+                            );
+                        }
+                        if current.color != *color {
+                            self.handle_action(
+                                &WorkspaceAction::RecolorProject {
+                                    path: path.clone(),
+                                    color: color.clone(),
+                                },
+                                ctx,
+                            );
+                        }
+                        if current.glyph != *glyph {
+                            self.handle_action(
+                                &WorkspaceAction::SetProjectGlyph {
+                                    path,
+                                    glyph: glyph.clone(),
+                                },
+                                ctx,
+                            );
+                        }
+                    }
+                } else {
+                    self.handle_action(
+                        &WorkspaceAction::PinProject {
+                            path: path.clone(),
+                            name: name.clone(),
+                            color: color.clone(),
+                            glyph: glyph.clone(),
+                        },
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn close_pin_project_dialog(&mut self, ctx: &mut ViewContext<Self>) {
+        self.current_workspace_state.is_pin_project_dialog_open = false;
+        self.pin_project_dialog.close();
+        ctx.notify();
+    }
+
+    /// Open the pin-project dialog (Task D5). When `existing` is provided,
+    /// the dialog opens in edit mode with prefilled fields and a locked
+    /// path; otherwise it opens in "pin new" mode.
+    fn open_pin_project_dialog(
+        &mut self,
+        existing: Option<RailProjectEdit>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.pin_project_dialog.view.update(ctx, |modal, ctx| {
+            modal.body().update(ctx, |body, ctx| match existing {
+                Some(edit) => body.open_for_edit(edit, ctx),
+                None => body.open_for_pin_new(ctx),
+            });
+        });
+        self.pin_project_dialog.open();
+        self.current_workspace_state.is_pin_project_dialog_open = true;
+        ctx.notify();
+    }
+
+    /// Open the OS folder picker for the pin-project dialog. On success,
+    /// hands the picked path to the dialog body which auto-derives name and
+    /// glyph from the basename when those fields haven't been edited.
+    fn open_pin_project_directory_picker(&mut self, ctx: &mut ViewContext<Self>) {
+        let modal_view = self.pin_project_dialog.view.clone();
+        ctx.open_file_picker(
+            move |result, ctx| {
+                let Ok(paths) = result else { return };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let path_buf: PathBuf = path.into();
+                modal_view.update(ctx, |modal, ctx| {
+                    modal.body().update(ctx, |body, ctx| {
+                        body.on_directory_picked(path_buf, ctx);
+                    });
+                });
+            },
+            warpui::platform::FilePickerConfiguration::new().folders_only(),
+        );
+    }
+
     /// Checks whether the tab config references the special-cased
     /// `autogenerated_branch_name` template var. If so, fetches existing
     /// branches and generates a unique themed name.
@@ -9863,6 +10305,10 @@ impl Workspace {
                         .map_or(SelectedTabColor::Unset, |tab| tab.selected_color),
                     left_panel,
                     right_panel,
+                    project_path: self
+                        .tabs
+                        .get(tab_index)
+                        .and_then(|tab| tab.project_path().map(str::to_owned)),
                 }
             })
             .filter(|tab| {
@@ -9946,6 +10392,7 @@ impl Workspace {
             left_panel_width,
             right_panel_width,
             agent_management_filters,
+            active_project_path: self.active_project_path.clone(),
         }
     }
 
@@ -10067,10 +10514,23 @@ impl Workspace {
 
     pub fn activate_prev_tab(&mut self, ctx: &mut ViewContext<Self>) {
         let index = if self.vertical_tabs_panel.search_query.is_empty() {
-            if self.active_tab_index > 0 {
-                self.active_tab_index - 1
-            } else {
-                self.tabs.len() - 1
+            // Walk through *visible* tabs only (top tab bar is filtered by
+            // active project). Tabs in other projects keep running but are
+            // skipped by Cmd+Shift+[.
+            let visible: Vec<usize> = self
+                .visible_tabs()
+                .into_iter()
+                .map(|(idx, _)| idx)
+                .collect();
+            if visible.is_empty() {
+                return;
+            }
+            match visible.iter().position(|&i| i == self.active_tab_index) {
+                Some(pos) => {
+                    let prev_pos = (pos + visible.len() - 1) % visible.len();
+                    visible[prev_pos]
+                }
+                None => visible[visible.len() - 1],
             }
         } else {
             let matching = self.vertical_tabs_panel.matching_tab_indices(
@@ -10091,10 +10551,23 @@ impl Workspace {
 
     pub fn activate_next_tab(&mut self, ctx: &mut ViewContext<Self>) {
         let index = if self.vertical_tabs_panel.search_query.is_empty() {
-            if self.active_tab_index + 1 < self.tabs.len() {
-                self.active_tab_index + 1
-            } else {
-                0
+            // Walk through *visible* tabs only (top tab bar is filtered by
+            // active project). Tabs in other projects keep running but are
+            // skipped by Cmd+Shift+].
+            let visible: Vec<usize> = self
+                .visible_tabs()
+                .into_iter()
+                .map(|(idx, _)| idx)
+                .collect();
+            if visible.is_empty() {
+                return;
+            }
+            match visible.iter().position(|&i| i == self.active_tab_index) {
+                Some(pos) => {
+                    let next_pos = (pos + 1) % visible.len();
+                    visible[next_pos]
+                }
+                None => visible[0],
             }
         } else {
             let matching = self.vertical_tabs_panel.matching_tab_indices(
@@ -10113,9 +10586,16 @@ impl Workspace {
     }
 
     pub fn activate_last_tab(&mut self, ctx: &mut ViewContext<Self>) {
-        if self.tabs.len() > 1 {
-            let target_index = self.tabs.len() - 1;
-            self.activate_tab(target_index, ctx);
+        // Cmd+9: last *visible* tab in the top bar.
+        let visible: Vec<usize> = self
+            .visible_tabs()
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .collect();
+        if visible.len() > 1 {
+            if let Some(&target_index) = visible.last() {
+                self.activate_tab(target_index, ctx);
+            }
         }
     }
 
@@ -10873,6 +11353,12 @@ impl Workspace {
                     }
                 }
             }
+
+            // Tag the new tab with the workspace's currently-active project so
+            // the projects rail can filter the top tab bar correctly. Restored
+            // tabs are tagged separately by the snapshot restore path.
+            let inherited_project_path = self.active_project_path.clone();
+            self.tabs[self.active_tab_index].set_project_path(inherited_project_path);
         }
 
         // If the previous tab's left panel was open, maintain that state with the new tab
@@ -10908,11 +11394,13 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
+        let mut new_tab = TabData::new(new_pane_group);
+        new_tab.set_project_path(self.active_project_path.clone());
         if self.tab_count() == 0 {
-            self.tabs.push(TabData::new(new_pane_group));
+            self.tabs.push(new_tab);
             self.activate_tab_internal(self.tab_count() - 1, ctx);
         } else {
-            self.tabs.insert(new_idx, TabData::new(new_pane_group));
+            self.tabs.insert(new_idx, new_tab);
             self.activate_tab_internal(new_idx, ctx);
         }
     }
@@ -11447,7 +11935,9 @@ impl Workspace {
             me.handle_file_tree_event(pane_group, event, ctx)
         });
 
-        self.tabs.push(TabData::new(new_pane_group.clone()));
+        let mut new_tab = TabData::new(new_pane_group.clone());
+        new_tab.set_project_path(self.active_project_path.clone());
+        self.tabs.push(new_tab);
         let new_tab_index = self.tab_count() - 1;
         self.activate_tab_internal(new_tab_index, ctx);
 
@@ -11884,12 +12374,25 @@ impl Workspace {
     /// Will determine if the dragged tab needs to be swapped with another tab in the list and
     /// perform the swap, making sure to maintain the active tab if necessary
     fn on_tab_drag(&mut self, current_index: usize, position: RectF, ctx: &mut ViewContext<Self>) {
-        let new_index = if FeatureFlag::VerticalTabs.is_enabled()
-            && *TabSettings::as_ref(ctx).use_vertical_tabs
-        {
+        let vertical_tabs_active = FeatureFlag::VerticalTabs.is_enabled()
+            && *TabSettings::as_ref(ctx).use_vertical_tabs;
+        // For the top tab bar (filtered by active project), drag-to-reorder
+        // should hop over hidden tabs from other projects. For the vertical
+        // tabs panel (Phase F territory), keep raw storage-neighbor behavior.
+        let visible_neighbors = if vertical_tabs_active {
+            None
+        } else {
+            Some(
+                self.visible_tabs()
+                    .into_iter()
+                    .map(|(idx, _)| idx)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let new_index = if vertical_tabs_active {
             self.calculate_updated_tab_index_vertical(current_index, position, ctx)
         } else {
-            self.calculate_updated_tab_index(current_index, position, ctx)
+            self.calculate_updated_tab_index(current_index, position, visible_neighbors, ctx)
         };
 
         if new_index != current_index {
@@ -11920,29 +12423,57 @@ impl Workspace {
         &self,
         current_index: usize,
         drag_position: RectF,
+        visible_neighbors: Option<Vec<usize>>,
         ctx: &mut ViewContext<Self>,
     ) -> usize {
         let midpoint_drag_x = (drag_position.min_x() + drag_position.max_x()) / 2.;
 
-        let maybe_left_tab = if current_index > 0 {
-            ctx.element_position_by_id(tab_position_id(current_index - 1))
-        } else {
-            None
+        // When the top bar is filtered by project, "neighbor" means the
+        // previous/next *visible* tab, not the storage-adjacent tab. Hidden
+        // tabs from other projects don't have rendered positions and must
+        // be skipped over so drag-reorder feels right inside the visible bar.
+        let (left_neighbor_index, right_neighbor_index) = match visible_neighbors {
+            Some(visible) => {
+                let pos = visible.iter().position(|&i| i == current_index);
+                let left =
+                    pos.and_then(|p| if p > 0 { Some(visible[p - 1]) } else { None });
+                let right = pos.and_then(|p| {
+                    if p + 1 < visible.len() {
+                        Some(visible[p + 1])
+                    } else {
+                        None
+                    }
+                });
+                (left, right)
+            }
+            None => {
+                let left = if current_index > 0 {
+                    Some(current_index - 1)
+                } else {
+                    None
+                };
+                let right = if current_index + 1 < self.tabs.len() {
+                    Some(current_index + 1)
+                } else {
+                    None
+                };
+                (left, right)
+            }
         };
-        if let Some(tab_position) = maybe_left_tab {
+
+        let maybe_left_tab =
+            left_neighbor_index.and_then(|idx| ctx.element_position_by_id(tab_position_id(idx)));
+        if let (Some(left_idx), Some(tab_position)) = (left_neighbor_index, maybe_left_tab) {
             if midpoint_drag_x < tab_position.max_x() {
-                return current_index - 1;
+                return left_idx;
             }
         }
 
-        let maybe_right_tab = if current_index < self.tabs.len() - 1 {
-            ctx.element_position_by_id(tab_position_id(current_index + 1))
-        } else {
-            None
-        };
-        if let Some(tab_position) = maybe_right_tab {
+        let maybe_right_tab =
+            right_neighbor_index.and_then(|idx| ctx.element_position_by_id(tab_position_id(idx)));
+        if let (Some(right_idx), Some(tab_position)) = (right_neighbor_index, maybe_right_tab) {
             if midpoint_drag_x > tab_position.min_x() {
-                return current_index + 1;
+                return right_idx;
             }
         }
 
@@ -11988,15 +12519,30 @@ impl Workspace {
         current_index
     }
 
-    // Move tab, given tab index, left or right
+    // Move tab, given tab storage index, left or right.
+    //
+    // With the projects rail, "left/right neighbor" means the previous/next
+    // *visible* tab in the top bar (i.e. the previous/next tab whose
+    // `project_path` matches the active project), not the previous/next tab
+    // in the full storage vec. Tabs from other projects are skipped over
+    // without being disturbed.
     fn move_tab(&mut self, index: usize, direction: TabMovement, ctx: &mut ViewContext<Self>) {
-        let tabs_len = self.tabs.len();
+        let visible: Vec<usize> = self
+            .visible_tabs()
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .collect();
+        let Some(visible_pos) = visible.iter().position(|&i| i == index) else {
+            // The source tab isn't in the active project — nothing to do.
+            // (Should not happen since the move action is dispatched from a
+            // tab rendered in the active-project bar.)
+            return;
+        };
         let new_index = match direction {
-            TabMovement::Left if index > 0 => index - 1,
-            TabMovement::Right if index < tabs_len - 1 => index + 1,
+            TabMovement::Left if visible_pos > 0 => visible[visible_pos - 1],
+            TabMovement::Right if visible_pos + 1 < visible.len() => visible[visible_pos + 1],
             _ => return,
         };
-        // Don't need to worry about negative numbers because that case is covered above
         self.tabs.swap(index, new_index);
 
         if index == self.active_tab_index {
@@ -17210,33 +17756,47 @@ impl Workspace {
                 Some(self.active_tab_index)
             };
 
+            // Render only tabs visible in the active project. Storage indices
+            // are kept stable so click handlers, drop targets, and the active
+            // tab highlight all continue to use storage-space indices; the
+            // visible count is what feeds TabBarState (e.g. close-button
+            // suppression when only one tab remains).
+            let visible: Vec<usize> =
+                self.visible_tabs().into_iter().map(|(idx, _)| idx).collect();
+
             let tab_bar_state = TabBarState {
-                tab_count: self.tabs.len(),
+                tab_count: visible.len(),
                 active_tab_index,
                 is_any_tab_renaming: self.current_workspace_state.is_tab_being_renamed(),
                 is_any_tab_dragging: self.current_workspace_state.is_tab_being_dragged,
                 hover_fixed_width,
+                last_visible_tab_index: visible.last().copied(),
             };
-
-            for i in 0..self.tabs.len() {
+            for &storage_idx in &visible {
                 // If we are hovered between two tabs, show the drop hover indicator
                 if self.hovered_tab_index.as_ref().is_some_and(
                     |hovered_index| match hovered_index {
-                        TabBarHoverIndex::BeforeTab(idx) => i == *idx,
+                        TabBarHoverIndex::BeforeTab(idx) => storage_idx == *idx,
                         TabBarHoverIndex::OverTab(_) => false,
                     },
                 ) {
                     tab_bar.add_child(self.render_tab_hover_indicator(appearance));
                 }
-                tab_bar.add_child(self.render_tab_in_tab_bar(i, tab_bar_state, ctx));
+                tab_bar.add_child(self.render_tab_in_tab_bar(storage_idx, tab_bar_state, ctx));
             }
 
-            // Fencepost problem - add the indicator at the end if needed
+            // Fencepost problem - add the indicator at the end if needed.
+            // Trailing hover comes from `AfterTabIndex(self.tabs.len())` on
+            // the outer drop target (still indexed in storage space), or from
+            // hovering past the last visible tab (BeforeTab(last_storage_idx + 1)).
+            let trailing_threshold = visible.last().map(|i| i + 1).unwrap_or(0);
             if self
                 .hovered_tab_index
                 .as_ref()
                 .is_some_and(|hovered_index| match hovered_index {
-                    TabBarHoverIndex::BeforeTab(idx) => self.tabs.len() == *idx,
+                    TabBarHoverIndex::BeforeTab(idx) => {
+                        self.tabs.len() == *idx || trailing_threshold == *idx
+                    }
                     TabBarHoverIndex::OverTab(_) => false,
                 })
             {
@@ -18844,6 +19404,13 @@ impl Workspace {
         let mut panels_view = Flex::row();
         let mut prev_panel_added = false;
 
+        // Projects rail (Task D1): always sits to the LEFT of every other
+        // panel. Hidden alongside the vertical-tabs panels in simplified WASM
+        // views where the rail isn't useful.
+        if !hide_vertical_tabs {
+            panels_view.add_child(crate::workspace::rail::view::render_rail(self, app));
+        }
+
         // Config-driven vertical-tabs-era panels (left side).
         // Hidden for simplified WASM views (notebooks, shared sessions, etc.)
         // where these panels are unnecessary.
@@ -19706,6 +20273,342 @@ impl Workspace {
         // Open the URL on desktop. This does nothing if the app isn't installed.
         crate::uri::web_intent_parser::open_url_on_desktop(url);
     }
+
+    // ---- Project rail action handlers (Task C2) ---------------------------
+    //
+    // The six rail-mutation handlers (PinProject, UnpinProject, RenameProject,
+    // RecolorProject, SetProjectGlyph, ReorderProject) call into the
+    // `RailProjectsModel` singleton. Switch/Move/Suppress are stubs filled out
+    // in Phases E and G.
+
+    fn switch_active_project(
+        &mut self,
+        new_path: Option<String>,
+        source: crate::workspace::rail::telemetry::SwitchSource,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if self.active_project_path == new_path {
+            return;
+        }
+        let from = self.active_project_path.clone();
+        self.active_project_path = new_path.clone();
+
+        // Persist the change incrementally. The next bulk `Snapshot` (triggered
+        // by `should_save_app_state_on_action` for `SwitchActiveProject`) will
+        // overwrite this row, but emitting the granular event keeps the column
+        // current in case the snapshot is delayed.
+        if let Some(sender) = self.model_event_sender.as_ref() {
+            let event = ModelEvent::SaveWindowActiveProjectPath {
+                window_id: self.window_id.as_usize() as i32,
+                project_path: new_path.clone(),
+            };
+            if let Err(err) = sender.send(event) {
+                log::error!("Failed to persist active_project_path: {err}");
+            }
+        }
+
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::ProjectSwitched {
+                from,
+                to: new_path.clone(),
+                source,
+            },
+        );
+
+        // E3: restore the last-focused tab for the project we just switched to.
+        // This re-activates whichever tab was previously focused, or falls back
+        // to the first tab in that project, or creates a fresh welcome tab if
+        // the project has no tabs in this window.
+        self.activate_last_focused_tab_in_project(new_path.as_deref(), ctx);
+
+        ctx.notify();
+    }
+
+    fn cycle_active_project(&mut self, delta: i32, ctx: &mut ViewContext<Self>) {
+        // Order: Inbox first, then pinned by rail_position.
+        let pinned: Vec<Option<String>> = std::iter::once(None)
+            .chain(
+                RailProjectsModel::as_ref(ctx)
+                    .pinned_projects()
+                    .into_iter()
+                    .map(|p| Some(p.path)),
+            )
+            .collect();
+
+        let current_idx = pinned
+            .iter()
+            .position(|p| *p == self.active_project_path)
+            .unwrap_or(0);
+        let new_idx =
+            ((current_idx as i32 + delta).rem_euclid(pinned.len() as i32)) as usize;
+        if let Some(target) = pinned.get(new_idx) {
+            self.switch_active_project(
+                target.clone(),
+                crate::workspace::rail::telemetry::SwitchSource::Keystroke,
+                ctx,
+            );
+        }
+    }
+
+    /// Switches the active tab to the most-recently-focused tab in
+    /// `project_path` (or Inbox when `None`). If that tab no longer exists,
+    /// falls back to the first tab tagged with the same project. If no tab in
+    /// the workspace belongs to the project, creates a fresh welcome tab for
+    /// it. Called from `switch_active_project` after `active_project_path` has
+    /// been updated.
+    fn activate_last_focused_tab_in_project(
+        &mut self,
+        project_path: Option<&str>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let key = project_path.map(String::from);
+
+        // Try the remembered last-focused tab. The map stores pane-group
+        // `EntityId`s, which are stable even when tabs to the left close and
+        // shift indices. If the remembered tab has been closed, the lookup
+        // misses and we fall through to the next strategy.
+        let target_index = self
+            .last_active_tab_by_project
+            .get(&key)
+            .and_then(|saved_id| {
+                let saved_id = *saved_id;
+                self.tabs
+                    .iter()
+                    .position(|t| t.pane_group.id() == saved_id)
+            })
+            .or_else(|| {
+                // Fall back to the first tab tagged with this project.
+                self.tabs
+                    .iter()
+                    .position(|t| t.project_path().map(String::from) == key)
+            });
+
+        if let Some(idx) = target_index {
+            self.set_active_tab_index(idx, ctx);
+            return;
+        }
+
+        // No tab in this window belongs to the project — create a fresh
+        // welcome tab for it. `add_welcome_tab` builds the tab with
+        // `PanesLayout::Snapshot(_)`, which `add_tab_with_pane_layout` treats
+        // as a restoration and therefore *skips* the auto-tag step that would
+        // otherwise inherit `self.active_project_path`. So we tag the new tab
+        // explicitly here to keep it visible under the active project's filter.
+        self.add_welcome_tab(ctx);
+        let project_path = self.active_project_path.clone();
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.set_project_path(project_path);
+        }
+    }
+
+    fn pin_project(
+        &mut self,
+        path: String,
+        name: String,
+        color: String,
+        glyph: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.pin(path, name, color, glyph, ctx);
+        });
+    }
+
+    fn unpin_project(&mut self, path: String, ctx: &mut ViewContext<Self>) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.unpin(&path, ctx);
+        });
+    }
+
+    fn rename_project(
+        &mut self,
+        path: String,
+        new_name: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.rename(&path, new_name, ctx);
+        });
+    }
+
+    fn recolor_project(
+        &mut self,
+        path: String,
+        new_color: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.recolor(&path, new_color, ctx);
+        });
+    }
+
+    fn set_project_glyph(
+        &mut self,
+        path: String,
+        new_glyph: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            model.set_glyph(&path, new_glyph, ctx);
+        });
+    }
+
+    fn reorder_project(
+        &mut self,
+        path: String,
+        new_position: i32,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        RailProjectsModel::handle(ctx).update(ctx, |model, ctx| {
+            let _ = model.reorder(&path, new_position, ctx);
+        });
+    }
+
+    fn move_tab_to_project(
+        &mut self,
+        tab_id: i32,
+        project_path: Option<String>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        // The C2 action keys tabs by their pane-group `EntityId` (cast to
+        // `i32` for the action payload). Map back and update the matching tab.
+        let target_id = EntityId::from_usize(tab_id as usize);
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.pane_group.id() == target_id)
+        else {
+            log::warn!("move_tab_to_project: tab {tab_id} not found");
+            return;
+        };
+        tab.set_project_path(project_path);
+        // The action only fires from the move-suggestion toast's "Move" button
+        // today, so this represents the user accepting the suggestion. If
+        // future surfaces (e.g. a context menu) dispatch `MoveTabToProject`
+        // directly, we'll need a separate emit point with `Manual` semantics.
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::MoveSuggestionAccepted,
+        );
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::TabAssignedToProject {
+                source: crate::workspace::rail::telemetry::AssignmentSource::Manual,
+            },
+        );
+        ctx.notify();
+        // Persistence is handled by the snapshot path: `MoveTabToProject`
+        // already returns true from `should_save_app_state_on_action`, which
+        // dispatches `workspace:save_app` after this handler returns.
+    }
+
+    fn suppress_move_suggestion(&mut self, tab_id: i32) {
+        let tab_id = EntityId::from_usize(tab_id as usize);
+        self.move_suggestion_suppressions.suppress_broad(tab_id);
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::MoveSuggestionDismissed,
+        );
+    }
+
+    /// Phase G: respond to a pane's working directory changing. When the new
+    /// cwd lands inside a pinned project's primary directory and the owning
+    /// tab isn't already in that project, surface a `DismissibleToast`
+    /// offering to move the tab there. Per-`(tab, project)` suppressions are
+    /// honored (and the toast's "Don't suggest for this tab" link broadens
+    /// the suppression to all targets for that tab).
+    fn handle_pane_cwd_change(
+        &mut self,
+        pane_id: EntityId,
+        new_cwd: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        // The trigger is keyed by pane group id (== tab id) since the
+        // `WorkingDirectoriesEvent::FocusedRepoChanged` event reports
+        // `pane_group_id`. So `pane_id` here is the tab id.
+        let tab_id = pane_id;
+        let Some(tab) = self.tabs.iter().find(|t| t.pane_group.id() == tab_id) else {
+            return;
+        };
+
+        // Match cwd against pinned projects.
+        let target = RailProjectsModel::as_ref(ctx).match_pinned_project_for_path(&new_cwd);
+
+        // Only suggest when the cwd points to a different project than the
+        // tab's current project path.
+        let current = tab.project_path().map(String::from);
+        if target == current {
+            return;
+        }
+
+        let Some(target_path) = target else {
+            return;
+        };
+
+        if self
+            .move_suggestion_suppressions
+            .is_suppressed(tab_id, &target_path)
+        {
+            return;
+        }
+
+        // Record this `(tab, target)` so subsequent cwd ticks into the same
+        // project don't re-trigger the toast until the user dismisses or
+        // explicitly re-enters the directory after suppression resets.
+        self.move_suggestion_suppressions
+            .debounce_per_target(tab_id, target_path.clone());
+
+        self.push_move_to_project_toast(tab_id, target_path, ctx);
+    }
+
+    fn push_move_to_project_toast(
+        &mut self,
+        tab_id: EntityId,
+        target_path: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let project_name = RailProjectsModel::as_ref(ctx)
+            .get(&target_path)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| target_path.clone());
+
+        let toast_text = format!(
+            "This tab moved into {} — move to project {}?",
+            target_path, project_name
+        );
+
+        let tab_id_payload = tab_id.as_usize() as i32;
+        let target_path_for_button = target_path.clone();
+        let move_button = ctx.add_typed_action_view(move |_ctx| {
+            let target_path = target_path_for_button.clone();
+            ActionButton::new("Move", crate::view_components::action_button::PrimaryTheme)
+                .with_size(crate::view_components::action_button::ButtonSize::Small)
+                .on_click(move |ctx| {
+                    ctx.dispatch_typed_action(WorkspaceAction::MoveTabToProject {
+                        tab_id: tab_id_payload,
+                        project_path: Some(target_path.clone()),
+                    });
+                })
+        });
+
+        let suppress_link = ToastLink::new("Don't suggest for this tab".to_string())
+            .with_onclick_action(WorkspaceAction::SuppressMoveSuggestion {
+                tab_id: tab_id_payload,
+            });
+
+        let toast = DismissibleToast::default(toast_text)
+            .with_action_button(move_button)
+            .with_link(suppress_link);
+
+        let window_id = self.window_id;
+        ToastStack::handle(ctx).update(ctx, |stack, ctx| {
+            stack.add_ephemeral_toast(toast, window_id, ctx);
+        });
+
+        crate::workspace::rail::telemetry::emit(
+            crate::workspace::rail::telemetry::RailTelemetryEvent::MoveSuggestionShown {
+                tab_id: tab_id_payload,
+                target_project_path: target_path,
+            },
+        );
+    }
 }
 
 impl Entity for Workspace {
@@ -19748,7 +20651,14 @@ impl TypedActionView for Workspace {
 
         match action {
             ActivateTab(index) => self.activate_tab(*index, ctx),
-            ActivateTabByNumber(num) => self.activate_tab(num.saturating_sub(1), ctx),
+            ActivateTabByNumber(num) => {
+                // Cmd+1..9 addresses the Nth *visible* tab in the top bar
+                // (1-based); translate to storage index since `activate_tab`
+                // takes a storage index.
+                if let Some(storage_idx) = self.visible_to_storage_index(num.saturating_sub(1)) {
+                    self.activate_tab(storage_idx, ctx);
+                }
+            }
             ActivatePrevTab => self.activate_prev_tab(ctx),
             OpenLaunchConfigSaveModal => self.open_launch_config_save_modal(ctx),
             ActivateNextTab => self.activate_next_tab(ctx),
@@ -21722,6 +22632,82 @@ impl TypedActionView for Workspace {
             SyncTrafficLights => {
                 self.sync_window_button_visibility(ctx);
             }
+            SwitchActiveProject { project_path } => {
+                // `SwitchActiveProject` is only dispatched from the rail's
+                // click handler today, so attribute it to a click. Keybindings
+                // route through `SwitchActiveProjectByRailPosition` /
+                // `NextProject` / `PrevProject` below.
+                self.switch_active_project(
+                    project_path.clone(),
+                    crate::workspace::rail::telemetry::SwitchSource::Click,
+                    ctx,
+                );
+            }
+            SwitchActiveProjectByRailPosition(n) => {
+                let pinned = RailProjectsModel::as_ref(ctx).pinned_projects();
+                let target = pinned.get(n.saturating_sub(1)).map(|p| p.path.clone());
+                self.switch_active_project(
+                    target,
+                    crate::workspace::rail::telemetry::SwitchSource::Keystroke,
+                    ctx,
+                );
+            }
+            NextProject => {
+                self.cycle_active_project(1, ctx);
+            }
+            PrevProject => {
+                self.cycle_active_project(-1, ctx);
+            }
+            PinProject {
+                path,
+                name,
+                color,
+                glyph,
+            } => {
+                self.pin_project(
+                    path.clone(),
+                    name.clone(),
+                    color.clone(),
+                    glyph.clone(),
+                    ctx,
+                );
+            }
+            UnpinProject { path } => {
+                self.unpin_project(path.clone(), ctx);
+            }
+            RenameProject { path, new_name } => {
+                self.rename_project(path.clone(), new_name.clone(), ctx);
+            }
+            RecolorProject { path, color } => {
+                self.recolor_project(path.clone(), color.clone(), ctx);
+            }
+            SetProjectGlyph { path, glyph } => {
+                self.set_project_glyph(path.clone(), glyph.clone(), ctx);
+            }
+            ReorderProject { path, new_position } => {
+                self.reorder_project(path.clone(), *new_position, ctx);
+            }
+            ToggleRailContextMenu { path, position } => {
+                self.toggle_rail_context_menu(path.clone(), *position, ctx);
+            }
+            OpenPinProjectDialog { existing } => {
+                self.open_pin_project_dialog(existing.clone(), ctx);
+            }
+            OpenPinProjectDirectoryPicker => {
+                self.open_pin_project_directory_picker(ctx);
+            }
+            MoveTabToProject {
+                tab_id,
+                project_path,
+            } => {
+                self.move_tab_to_project(*tab_id, project_path.clone(), ctx);
+            }
+            SuppressMoveSuggestion { tab_id } => {
+                self.suppress_move_suggestion(*tab_id);
+            }
+            HandlePaneCwdChange { pane_id, new_cwd } => {
+                self.handle_pane_cwd_change(*pane_id, new_cwd.clone(), ctx);
+            }
         };
         if action.should_save_app_state_on_action() {
             ctx.dispatch_global_action("workspace:save_app", ());
@@ -22201,6 +23187,19 @@ impl View for Workspace {
             );
         }
 
+        // Rail context menu (Task D3): anchored at the right-click position.
+        if let Some((_, position)) = &self.show_rail_context_menu {
+            stack.add_positioned_overlay_child(
+                ChildView::new(&self.rail_context_menu).finish(),
+                OffsetPositioning::offset_from_parent(
+                    *position,
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::TopLeft,
+                    ChildAnchor::TopLeft,
+                ),
+            );
+        }
+
         // Render the new session dropdown menu. This is outside the tab bar visibility
         // gate because it can also be opened from the vertical tabs panel.
         if self.show_new_session_dropdown_menu.is_some() {
@@ -22521,6 +23520,10 @@ impl View for Workspace {
 
         if self.new_worktree_modal.is_open() {
             stack.add_child(self.new_worktree_modal.render());
+        }
+
+        if self.pin_project_dialog.is_open() {
+            stack.add_child(self.pin_project_dialog.render());
         }
 
         if self.workflow_modal.as_ref(app).is_open() {

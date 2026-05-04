@@ -63,6 +63,10 @@ impl ProjectManagementModel {
                 path: path.to_string_lossy().to_string(),
                 added_ts: now,
                 last_opened_ts: Some(now),
+                name: None,
+                color: None,
+                glyph: None,
+                rail_position: None,
             };
             self.projects.insert(path.clone(), project.clone());
             project
@@ -78,7 +82,11 @@ impl ProjectManagementModel {
     /// Save a project to the database
     fn save_project(&self, project: Project) {
         if let Some(sender) = &self.model_event_sender {
-            let event = ModelEvent::UpsertProject { project };
+            let event = ModelEvent::SaveProjectHistory {
+                path: project.path,
+                added_ts: project.added_ts,
+                last_opened_ts: project.last_opened_ts,
+            };
             if let Err(err) = sender.send(event) {
                 log::error!("Failed to save project to database: {err}");
             }

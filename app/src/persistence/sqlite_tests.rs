@@ -139,6 +139,7 @@ fn test_terminal_window_snapshot(vertical_tabs_panel_open: bool) -> WindowSnapsh
             selected_color: SelectedTabColor::default(),
             left_panel: None,
             right_panel: None,
+            project_path: None,
         }],
         active_tab_index: 0,
         bounds: None,
@@ -153,6 +154,7 @@ fn test_terminal_window_snapshot(vertical_tabs_panel_open: bool) -> WindowSnapsh
         left_panel_width: None,
         right_panel_width: None,
         agent_management_filters: None,
+        active_project_path: None,
     }
 }
 
@@ -222,6 +224,7 @@ fn test_sqlite_round_trips_custom_vertical_tabs_title() {
                 selected_color: SelectedTabColor::default(),
                 left_panel: None,
                 right_panel: None,
+                project_path: None,
             }],
             active_tab_index: 0,
             bounds: None,
@@ -236,6 +239,7 @@ fn test_sqlite_round_trips_custom_vertical_tabs_title() {
             left_panel_width: None,
             right_panel_width: None,
             agent_management_filters: None,
+            active_project_path: None,
         }],
         active_window_index: Some(0),
         block_lists: Default::default(),
@@ -294,6 +298,7 @@ fn test_sqlite_round_trips_code_pane_with_multiple_tabs() {
                 selected_color: SelectedTabColor::default(),
                 left_panel: None,
                 right_panel: None,
+                project_path: None,
             }],
             active_tab_index: 0,
             bounds: None,
@@ -308,6 +313,7 @@ fn test_sqlite_round_trips_code_pane_with_multiple_tabs() {
             left_panel_width: None,
             right_panel_width: None,
             agent_management_filters: None,
+            active_project_path: None,
         }],
         active_window_index: Some(0),
         block_lists: Default::default(),
@@ -414,4 +420,149 @@ fn test_deserialize_corrupted_guests() {
             guests: vec![],
         })
     );
+}
+
+/// Verifies that updating history columns (added_ts/last_opened_ts) on an
+/// existing pinned project does not clobber its rail metadata
+/// (name/color/glyph/rail_position). This is the contract enforced by the
+/// column-scoped UPSERT in `save_project_history`.
+#[test]
+fn save_project_history_preserves_rail_metadata() {
+    let tempdir = tempfile::tempdir().expect("tempdir should be created");
+    let database_path = tempdir.path().join("warp.sqlite");
+    let mut conn = setup_database(&database_path).expect("database should initialize");
+
+    // Seed a pinned (rail) row.
+    super::save_project_rail(
+        &mut conn,
+        "/x".to_string(),
+        "name".to_string(),
+        "blue".to_string(),
+        "X".to_string(),
+        0,
+    )
+    .expect("save_project_rail should succeed");
+
+    // Update history-only columns with new timestamps.
+    let new_added_ts = chrono::DateTime::from_timestamp(1_700_000_000, 0)
+        .expect("valid timestamp")
+        .naive_utc();
+    let new_last_opened_ts = chrono::DateTime::from_timestamp(1_700_000_500, 0)
+        .expect("valid timestamp")
+        .naive_utc();
+    super::save_project_history(
+        &mut conn,
+        "/x".to_string(),
+        new_added_ts,
+        Some(new_last_opened_ts),
+    )
+    .expect("save_project_history should succeed");
+
+    let projects = super::get_all_projects(&mut conn).expect("should read projects");
+    assert_eq!(projects.len(), 1, "expected exactly one project row");
+    let project = &projects[0];
+
+    // Rail metadata must be preserved.
+    assert_eq!(project.name.as_deref(), Some("name"));
+    assert_eq!(project.color.as_deref(), Some("blue"));
+    assert_eq!(project.glyph.as_deref(), Some("X"));
+    assert_eq!(project.rail_position, Some(0));
+
+    // History columns must reflect the new values.
+    assert_eq!(project.added_ts, new_added_ts);
+    assert_eq!(project.last_opened_ts, Some(new_last_opened_ts));
+}
+
+/// Verifies that adding rail metadata to an existing history-only row does
+/// not clobber its history columns (added_ts/last_opened_ts). This is the
+/// contract enforced by the column-scoped UPSERT in `save_project_rail`.
+#[test]
+fn save_project_rail_preserves_history_columns() {
+    let tempdir = tempfile::tempdir().expect("tempdir should be created");
+    let database_path = tempdir.path().join("warp.sqlite");
+    let mut conn = setup_database(&database_path).expect("database should initialize");
+
+    // Insert a history-only row.
+    let ts1 = chrono::DateTime::from_timestamp(1_600_000_000, 0)
+        .expect("valid timestamp")
+        .naive_utc();
+    let ts2 = chrono::DateTime::from_timestamp(1_600_000_750, 0)
+        .expect("valid timestamp")
+        .naive_utc();
+    super::save_project_history(&mut conn, "/x".to_string(), ts1, Some(ts2))
+        .expect("save_project_history should succeed");
+
+    // Add rail metadata via the rail writer.
+    super::save_project_rail(
+        &mut conn,
+        "/x".to_string(),
+        "name".to_string(),
+        "blue".to_string(),
+        "X".to_string(),
+        0,
+    )
+    .expect("save_project_rail should succeed");
+
+    let projects = super::get_all_projects(&mut conn).expect("should read projects");
+    assert_eq!(projects.len(), 1, "expected exactly one project row");
+    let project = &projects[0];
+
+    // History columns must be unchanged.
+    assert_eq!(project.added_ts, ts1);
+    assert_eq!(project.last_opened_ts, Some(ts2));
+
+    // Rail metadata must now be populated.
+    assert_eq!(project.name.as_deref(), Some("name"));
+    assert_eq!(project.color.as_deref(), Some("blue"));
+    assert_eq!(project.glyph.as_deref(), Some("X"));
+    assert_eq!(project.rail_position, Some(0));
+}
+
+/// Verifies that clearing rail metadata only nulls the rail columns and
+/// leaves history columns (added_ts/last_opened_ts) untouched. This is the
+/// contract enforced by the targeted UPDATE in `clear_project_rail`.
+#[test]
+fn clear_project_rail_leaves_history_intact() {
+    let tempdir = tempfile::tempdir().expect("tempdir should be created");
+    let database_path = tempdir.path().join("warp.sqlite");
+    let mut conn = setup_database(&database_path).expect("database should initialize");
+
+    // Insert a row via the rail writer (this seeds added_ts/last_opened_ts to
+    // "now" as a side effect of the rail upsert).
+    super::save_project_rail(
+        &mut conn,
+        "/x".to_string(),
+        "name".to_string(),
+        "blue".to_string(),
+        "X".to_string(),
+        0,
+    )
+    .expect("save_project_rail should succeed");
+
+    // Capture the history columns prior to clearing.
+    let projects_before = super::get_all_projects(&mut conn).expect("should read projects");
+    assert_eq!(projects_before.len(), 1);
+    let added_ts_before = projects_before[0].added_ts;
+    let last_opened_ts_before = projects_before[0].last_opened_ts;
+
+    // Clear rail metadata.
+    super::clear_project_rail(&mut conn, "/x").expect("clear_project_rail should succeed");
+
+    let projects_after = super::get_all_projects(&mut conn).expect("should read projects");
+    assert_eq!(
+        projects_after.len(),
+        1,
+        "clear_project_rail must not delete the row"
+    );
+    let project = &projects_after[0];
+
+    // Rail columns must be cleared.
+    assert_eq!(project.name, None);
+    assert_eq!(project.color, None);
+    assert_eq!(project.glyph, None);
+    assert_eq!(project.rail_position, None);
+
+    // History columns must be unchanged from before the clear.
+    assert_eq!(project.added_ts, added_ts_before);
+    assert_eq!(project.last_opened_ts, last_opened_ts_before);
 }

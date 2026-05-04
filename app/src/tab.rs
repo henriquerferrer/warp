@@ -144,6 +144,11 @@ pub struct TabData {
     pub indicator_hover_state: MouseStateHandle,
     // Used by a later drag-tab branch to distinguish tabs that have moved into detached windows.
     pub detached: bool,
+    /// Path of the project this tab belongs to, used by the projects rail to
+    /// filter the top tab bar. `None` means the tab is not tagged to any
+    /// project (i.e. global "Inbox" view). Persisted via the `TabSnapshot`
+    /// pipeline.
+    project_path: Option<String>,
 }
 
 const TAB_COLOR_ICON_PATH: &str = "bundled/svg/ellipse.svg";
@@ -161,12 +166,33 @@ impl TabData {
             selected_color: SelectedTabColor::Unset,
             indicator_hover_state: Default::default(),
             detached: false,
+            project_path: None,
         }
     }
 
     /// The resolved tab color: manual selection takes priority over directory default.
     pub fn color(&self) -> Option<AnsiColorIdentifier> {
         self.selected_color.resolve(self.default_directory_color)
+    }
+
+    /// The path of the project this tab is tagged to, or `None` for tabs that
+    /// don't belong to a pinned project (the rail's global "Inbox" filter).
+    pub fn project_path(&self) -> Option<&str> {
+        self.project_path.as_deref()
+    }
+
+    /// Updates the project this tab is tagged to. Pass `None` to clear the
+    /// tag (move the tab back to "Inbox").
+    pub fn set_project_path(&mut self, path: Option<String>) {
+        self.project_path = path;
+    }
+
+    /// True when this tab should be visible under the given active project.
+    /// Used by the projects rail to filter the top tab bar; tabs in other
+    /// projects continue to exist in `Workspace::tabs` and keep their
+    /// processes running, they're just hidden from the top bar.
+    pub fn is_visible_in(&self, active_project: Option<&str>) -> bool {
+        self.project_path() == active_project
     }
 
     /// Returns the menu items for the context menu on right mouse click.
@@ -544,11 +570,20 @@ impl TabData {
 /// specific tab. Passed to the tab component so it can determine how to render.
 #[derive(Clone, Copy)]
 pub struct TabBarState {
+    /// Number of tabs visible in the top bar. With the projects rail, this
+    /// is the count of tabs whose `project_path` matches the active project,
+    /// not the total number of tabs in the workspace.
     pub tab_count: usize,
     pub active_tab_index: Option<usize>,
     pub is_any_tab_renaming: bool,
     pub is_any_tab_dragging: bool,
     pub hover_fixed_width: Option<f32>,
+    /// Storage index of the last tab visible in the bar, or `None` when the
+    /// bar is empty. Used by `TabComponent` to detect whether *this* tab is
+    /// the rightmost one (e.g. for clearing the hover-width override on
+    /// close-button click). With filtering, the storage index of the last
+    /// visible tab is not necessarily `tab_count - 1`.
+    pub last_visible_tab_index: Option<usize>,
 }
 
 /// Possible states of the tab indicator.
@@ -989,7 +1024,7 @@ impl<'a> TabComponent<'a> {
             let tab_index = self.tab_index;
             let close_mouse_state = self.tab.close_mouse_state.clone();
             let position_id = tab_position_id(tab_index);
-            let is_last_tab = tab_index == self.tab_bar.tab_count - 1;
+            let is_last_tab = self.tab_bar.last_visible_tab_index == Some(tab_index);
 
             let default_background = background.unwrap_or_else(|| {
                 Fill::Solid(coloru_with_opacity(

@@ -56,6 +56,10 @@ pub struct WindowSnapshot {
     pub left_panel_width: Option<f32>,
     pub right_panel_width: Option<f32>,
     pub agent_management_filters: Option<PersistedAgentManagementFilters>,
+    /// Path of the active project for this window when the snapshot was taken,
+    /// or `None` when the global "Inbox" view is active. Restored on startup
+    /// to drive the projects rail's active-accent state.
+    pub active_project_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +70,11 @@ pub struct TabSnapshot {
     pub selected_color: SelectedTabColor,
     pub left_panel: Option<LeftPanelSnapshot>,
     pub right_panel: Option<RightPanelSnapshot>,
+    /// Path of the project this tab belongs to when the snapshot was taken,
+    /// or `None` when the tab isn't tagged to any pinned project (i.e. lives
+    /// in the rail's global "Inbox"). Restored on startup so the top tab bar
+    /// can filter by active project.
+    pub project_path: Option<String>,
 }
 
 impl TabSnapshot {

@@ -337,6 +337,10 @@ diesel::table! {
         path -> Text,
         added_ts -> Timestamp,
         last_opened_ts -> Nullable<Timestamp>,
+        name -> Nullable<Text>,
+        color -> Nullable<Text>,
+        glyph -> Nullable<Text>,
+        rail_position -> Nullable<Integer>,
     }
 }
 
@@ -360,6 +364,7 @@ diesel::table! {
         window_id -> Integer,
         custom_title -> Nullable<Text>,
         color -> Nullable<Text>,
+        project_path -> Nullable<Text>,
     }
 }
 
@@ -447,6 +452,7 @@ diesel::table! {
         agent_management_filters -> Nullable<Text>,
         left_panel_open -> Nullable<Bool>,
         vertical_tabs_panel_open -> Nullable<Bool>,
+        active_project_path -> Nullable<Text>,
     }
 }
 

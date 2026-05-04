@@ -26,7 +26,7 @@ use std::thread::JoinHandle;
 
 use crate::ai::persisted_workspace::EnablementState;
 use ai::project_context::model::ProjectRulePath;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use lsp::supported_servers::LSPServerType;
 use uuid::Uuid;
 use warp_core::command::ExitCode;
@@ -336,6 +336,21 @@ pub enum ModelEvent {
     UpsertProject {
         project: Project,
     },
+    SaveProjectHistory {
+        path: String,
+        added_ts: NaiveDateTime,
+        last_opened_ts: Option<NaiveDateTime>,
+    },
+    SaveProjectRail {
+        path: String,
+        name: String,
+        color: String,
+        glyph: String,
+        rail_position: i32,
+    },
+    ClearProjectRail {
+        path: String,
+    },
     DeleteProject {
         path: String,
     },
@@ -384,5 +399,9 @@ pub enum ModelEvent {
         content: String,
         version: i32,
         title: String,
+    },
+    SaveWindowActiveProjectPath {
+        window_id: i32,
+        project_path: Option<String>,
     },
 }

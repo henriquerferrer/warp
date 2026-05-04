@@ -222,6 +222,7 @@ use crate::notebooks::CloudNotebook;
 use crate::palette::PaletteMode;
 use crate::persistence::PersistenceWriter;
 use crate::projects::ProjectManagementModel;
+use crate::workspace::rail::RailProjectsModel;
 use crate::server::cloud_objects::{listener::Listener, update_manager::UpdateManager};
 use crate::server::experiments::ServerExperiments;
 use crate::server::sync_queue::{QueueItem, SyncQueue};
@@ -1497,8 +1498,16 @@ fn initialize_app(
         ctx.add_singleton_model(|_| GitStatusUpdateModel::new());
     }
 
+    let persisted_projects_for_rail = persisted_projects.clone();
     ctx.add_singleton_model(|ctx| {
         ProjectManagementModel::new(persisted_projects, persistence_writer.sender(), ctx)
+    });
+    ctx.add_singleton_model(|ctx| {
+        RailProjectsModel::new(
+            persisted_projects_for_rail,
+            persistence_writer.sender(),
+            ctx,
+        )
     });
 
     ctx.add_singleton_model(move |_| History::new(command_history));

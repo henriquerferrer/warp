@@ -24,6 +24,13 @@ impl EntityId {
     pub fn from_usize(value: usize) -> EntityId {
         EntityId(value)
     }
+
+    /// Returns the inner `usize` value. Pairs with `from_usize` for the
+    /// occasional case where an entity id needs to be passed through an
+    /// integer-typed payload (e.g. an action variant).
+    pub fn as_usize(self) -> usize {
+        self.0
+    }
 }
 
 impl fmt::Display for EntityId {

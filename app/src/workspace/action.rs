@@ -95,6 +95,18 @@ impl VerticalTabsPaneContextMenuTarget {
     }
 }
 
+/// Snapshot of an existing pinned project, used to pre-populate the pin
+/// dialog when it is opened from a rail item's right-click menu (Rename /
+/// Change color / Change glyph). `path` is read-only in the dialog when
+/// editing — only `name`, `color`, and `glyph` can be changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailProjectEdit {
+    pub path: String,
+    pub name: String,
+    pub color: String,
+    pub glyph: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkspaceAction {
     ActivateTab(usize),
@@ -272,6 +284,82 @@ pub enum WorkspaceAction {
     OpenCodeReviewPanel(PaneViewLocator),
     /// Toggles the vertical tabs panel. This happens as an explicit action from the user.
     ToggleVerticalTabsPanel,
+    // Project rail actions.
+    //
+    // Color and glyph payloads use raw `String` (rather than newtype wrappers) to match the
+    // existing pattern of sibling actions like `SetActiveTabName(String)`. There is no
+    // pre-existing `ProjectColor` / `ProjectGlyph` type to reuse, and `SelectedTabColor` is
+    // tab-specific. `tab_id` uses `i32` because the canonical persisted tab identifier in
+    // `crates/persistence/src/model.rs` is `pub tab_id: i32` — there is no `TabId` newtype.
+    SwitchActiveProject {
+        project_path: Option<String>,
+    },
+    /// Switch to the Nth pinned project in the rail (1-based, like ActivateTabByNumber).
+    SwitchActiveProjectByRailPosition(usize),
+    NextProject,
+    PrevProject,
+    PinProject {
+        path: String,
+        name: String,
+        color: String,
+        glyph: String,
+    },
+    UnpinProject {
+        path: String,
+    },
+    RenameProject {
+        path: String,
+        new_name: String,
+    },
+    RecolorProject {
+        path: String,
+        color: String,
+    },
+    SetProjectGlyph {
+        path: String,
+        glyph: String,
+    },
+    ReorderProject {
+        path: String,
+        new_position: i32,
+    },
+    /// Open or close the right-click context menu for a rail item.
+    /// `path` is the project path of the right-clicked rail item; the
+    /// Inbox row never dispatches this (no editable state).
+    ToggleRailContextMenu {
+        path: String,
+        position: Vector2F,
+    },
+    /// Open the "Pin a project" dialog launched from the rail's `+` button.
+    /// Carries an optional existing-project payload so the rail's right-click
+    /// menu can route Rename/Change color/Change glyph through the same
+    /// dialog with prefilled fields. When `existing` is `None`, the dialog
+    /// opens in "Pin new" mode with an empty path field.
+    OpenPinProjectDialog {
+        existing: Option<RailProjectEdit>,
+    },
+    /// Internal: workspace dispatches this from the dialog's "Choose folder"
+    /// button so it can show the OS folder picker without leaking
+    /// `ctx.open_file_picker` access through the dialog view itself.
+    OpenPinProjectDirectoryPicker,
+    MoveTabToProject {
+        tab_id: i32,
+        project_path: Option<String>,
+    },
+    SuppressMoveSuggestion {
+        tab_id: i32,
+    },
+    /// Phase G: dispatched when a pane's working directory changes to a path
+    /// that lies inside a different pinned project's primary directory. The
+    /// workspace handler decides whether to surface a toast suggesting a move
+    /// (subject to per-`(tab, project)` debouncing).
+    HandlePaneCwdChange {
+        /// Identifier of the pane whose cwd changed. We use the owning pane
+        /// group's `EntityId` (which mirrors the tab id used elsewhere by the
+        /// rail) since `WorkingDirectoriesEvent` is keyed by pane group.
+        pane_id: EntityId,
+        new_cwd: String,
+    },
     ToggleVerticalTabsSettingsPopup,
     SetVerticalTabsDisplayGranularity(VerticalTabsDisplayGranularity),
     SetVerticalTabsTabItemMode(VerticalTabsTabItemMode),
@@ -758,7 +846,19 @@ impl WorkspaceAction {
             | SummarizeAIConversation { .. }
             | OpenRepository { .. }
             | SelectTabConfig(_)
-            | ToggleVerticalTabsPanel => true, // actions that actually change a state of the state of user's
+            | ToggleVerticalTabsPanel
+            | SwitchActiveProject { .. }
+            | SwitchActiveProjectByRailPosition(_)
+            | NextProject
+            | PrevProject
+            | PinProject { .. }
+            | UnpinProject { .. }
+            | RenameProject { .. }
+            | RecolorProject { .. }
+            | SetProjectGlyph { .. }
+            | ReorderProject { .. }
+            | MoveTabToProject { .. }
+            | SuppressMoveSuggestion { .. } => true, // actions that actually change a state of the state of user's
             // workspace would most likely require a save, so that if the app gets
             // restarted, the user can continue working
             AutoupdateFailureLink
@@ -872,6 +972,9 @@ impl WorkspaceAction {
             | OpenCLIAgentToolbarEditor
             | OpenHeaderToolbarEditor
             | ShowHeaderToolbarContextMenu { .. }
+            | ToggleRailContextMenu { .. }
+            | OpenPinProjectDialog { .. }
+            | OpenPinProjectDirectoryPicker
             | Reauth
             | SignupAnonymousUser
             | LogOut
@@ -940,7 +1043,8 @@ impl WorkspaceAction {
             | TabConfigSidecarRemoveConfig { .. }
             | OpenSettingsFile
             | FixSettingsWithOz { .. }
-            | OpenNetworkLogPane => false,
+            | OpenNetworkLogPane
+            | HandlePaneCwdChange { .. } => false,
             #[cfg(debug_assertions)]
             ShowHoaOnboardingFlow => false,
             #[cfg(target_family = "wasm")]

@@ -216,6 +216,17 @@ A new `RailTelemetryEvent` enum (mirroring `VerticalTabsTelemetryEvent` shape, d
 - **Persistence tests**: existing diesel migration test harness; verify the migrations are idempotent, that history reads/writes via `ProjectManagementModel` continue to work as before, that pinning preserves history columns, that unpinning preserves history columns and only nulls the rail columns, and that `save_project_history` and `save_project_rail` cannot clobber each other's columns.
 - **Integration test** in `crates/integration` (per `warp-integration-test` skill conventions): pin two projects, open tabs in each, switch via rail click, assert top tab bar and vertical tabs reflect only the active project; trigger `cd` and assert the toast appears, click Move, assert the tab moves.
 
+## Relationship to AI Code Workspace
+
+Warp already has a "code workspace" concept in `crates/ai/src/workspace.rs` (`PersistedWorkspace`) that defines the scope for codebase indexing, project rules, and LSP. It is keyed by repo path, the same identifier the rail uses for a pinned project. The two are deliberately kept independent in v1:
+
+- **Shared join key, independent lifecycle.** A rail project's `path` may equal an AI workspace's `repo_path`, but pinning/unpinning a rail project does not create, modify, or delete an AI workspace — and vice versa. Each model owns its own table (`projects` for rail/history, `workspace_metadata` for AI scope) and its own writers.
+- **Different gates.** The rail is fully local-first: no cloud calls, no account dependency, no AI feature flags. The AI workspace requires a Warp account and AI to be enabled (`UserWorkspaces::is_codebase_context_enabled`). A logged-out user's rail works fully; their AI workspace is dormant.
+- **No surfaced AI affordances on rail UI.** The rail's right-click menu, tooltips, and pin dialog do not mention or imply AI features. Codebase indexing and project rules continue to live in their existing surfaces (Settings → AI, Welcome view, etc.).
+- **Naming.** "Project" is the user-facing word for a rail entry. "Code workspace" remains the term for the AI scope. They overlap on `path` but not on identity in the UI.
+
+Convergence is plausible long-term — a single "project" entity with rail/history/code faces — but is explicitly out of scope for v1. Doing it now would couple rail's lifecycle to a feature behind login and an evolving server-side gate. Keeping them independent preserves the rail as a useful, fully-local feature even when AI is unavailable.
+
 ## Component / Module Layout
 
 New code lands in:

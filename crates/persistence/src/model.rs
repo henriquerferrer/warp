@@ -42,6 +42,7 @@ pub struct Window {
     pub agent_management_filters: Option<String>,
     pub left_panel_open: Option<bool>,
     pub vertical_tabs_panel_open: Option<bool>,
+    pub active_project_path: Option<String>,
 }
 
 #[derive(Identifiable, Insertable, Queryable)]
@@ -224,6 +225,10 @@ pub struct Project {
     pub path: String,
     pub added_ts: NaiveDateTime,
     pub last_opened_ts: Option<NaiveDateTime>,
+    pub name: Option<String>,
+    pub color: Option<String>,
+    pub glyph: Option<String>,
+    pub rail_position: Option<i32>,
 }
 
 impl Project {
@@ -339,6 +344,7 @@ pub struct NewWindow {
     pub agent_management_filters: Option<String>,
     pub left_panel_open: Option<bool>,
     pub vertical_tabs_panel_open: Option<bool>,
+    pub active_project_path: Option<String>,
 }
 
 #[derive(Identifiable, Queryable, Associations)]
@@ -348,6 +354,7 @@ pub struct Tab {
     pub window_id: i32,
     pub custom_title: Option<String>,
     pub color: Option<String>,
+    pub project_path: Option<String>,
 }
 
 #[derive(Insertable)]
@@ -356,6 +363,7 @@ pub struct NewTab {
     pub window_id: i32,
     pub custom_title: Option<String>,
     pub color: Option<String>,
+    pub project_path: Option<String>,
 }
 
 /// The panes data model includes pane_nodes, pane_leaves and pane_branches.
