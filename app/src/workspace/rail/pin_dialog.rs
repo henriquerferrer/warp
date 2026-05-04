@@ -94,10 +94,17 @@ const SWATCH_SIZE: f32 = 28.;
 const SWATCH_GAP: f32 = 8.;
 const SWATCH_RADIUS: Radius = Radius::Pixels(6.);
 const SWATCH_BORDER_WIDTH: f32 = 2.;
-/// Standardised height for all in-body input fields and inline buttons.
-/// Matches `FOOTER_BUTTON_HEIGHT` so primary surfaces don't visually shear
-/// against each other.
+/// Height for the inline "Choose folder…" button. Editor-bearing form
+/// fields don't get a fixed height — `EditorView::single_line` sizes
+/// itself to its own line height + caret padding and ignores upstream
+/// height constraints — so we only enforce a fixed height where it
+/// actually matters (the inline button).
 const FIELD_HEIGHT: f32 = 32.;
+/// Vertical padding inside form fields (path display, name editor,
+/// glyph editor). Symmetric so the field height = editor line height
+/// + 2 × this. Matches the visual line-height of the inline button at
+/// FIELD_HEIGHT.
+const FIELD_VERTICAL_PADDING: f32 = 6.;
 /// Minimum width for the inline "Choose folder…" button so it doesn't get
 /// squeezed when the path text is long.
 const FOLDER_BUTTON_MIN_WIDTH: f32 = 124.;
@@ -368,19 +375,18 @@ impl PinProjectDialog {
         )
         .with_color(path_color.into())
         .finish();
-        let path_text = ConstrainedBox::new(
-            Container::new(warpui::elements::Align::new(path_label).left().finish())
-                .with_padding_left(10.)
-                .with_padding_right(10.)
-                .with_background(internal_colors::fg_overlay_1(theme))
-                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
-                .with_border(
-                    Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)),
-                )
-                .finish(),
-        )
-        .with_height(FIELD_HEIGHT)
-        .finish();
+        // Read-only text styled with the same chrome as the editor fields
+        // (matching FIELD_VERTICAL_PADDING + corner radius + border + bg)
+        // so all three form fields end up at the same visual height.
+        let path_text = Container::new(path_label)
+            .with_padding_left(10.)
+            .with_padding_right(10.)
+            .with_padding_top(FIELD_VERTICAL_PADDING)
+            .with_padding_bottom(FIELD_VERTICAL_PADDING)
+            .with_background(internal_colors::fg_overlay_1(theme))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+            .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)))
+            .finish();
 
         // The path field is read-only when editing an existing pinned
         // project — the rail does not support changing a project's path.
@@ -571,21 +577,20 @@ impl View for PinProjectDialog {
                 .with_margin_top(SECTION_GAP)
                 .finish(),
         );
-        let name_field = ConstrainedBox::new(
-            Container::new(
-                warpui::elements::Align::new(ChildView::new(&self.name_editor).finish())
-                    .left()
-                    .finish(),
-            )
+        // Editor renders at its own natural single-line height; we just
+        // wrap it in a Container that supplies the form-field chrome
+        // (background fill, 1px outline, rounded corners). Mirroring the
+        // height with a ConstrainedBox here would clip the editor — its
+        // intrinsic line height + caret padding is taller than 32px.
+        let name_field = Container::new(ChildView::new(&self.name_editor).finish())
             .with_padding_left(10.)
             .with_padding_right(10.)
+            .with_padding_top(FIELD_VERTICAL_PADDING)
+            .with_padding_bottom(FIELD_VERTICAL_PADDING)
             .with_background(internal_colors::fg_overlay_1(theme))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
             .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)))
-            .finish(),
-        )
-        .with_height(FIELD_HEIGHT)
-        .finish();
+            .finish();
         body.add_child(name_field);
 
         // Color grid
@@ -602,21 +607,21 @@ impl View for PinProjectDialog {
                 .with_margin_top(SECTION_GAP)
                 .finish(),
         );
+        // Same chrome as `name_field`; only difference is the explicit
+        // width constraint (the field accepts a single character, so a
+        // narrow box reads correctly).
         let glyph_field = ConstrainedBox::new(
-            Container::new(
-                warpui::elements::Align::new(ChildView::new(&self.glyph_editor).finish())
-                    .left()
-                    .finish(),
-            )
-            .with_padding_left(10.)
-            .with_padding_right(10.)
-            .with_background(internal_colors::fg_overlay_1(theme))
-            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
-            .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)))
-            .finish(),
+            Container::new(ChildView::new(&self.glyph_editor).finish())
+                .with_padding_left(10.)
+                .with_padding_right(10.)
+                .with_padding_top(FIELD_VERTICAL_PADDING)
+                .with_padding_bottom(FIELD_VERTICAL_PADDING)
+                .with_background(internal_colors::fg_overlay_1(theme))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_3(theme)))
+                .finish(),
         )
         .with_width(GLYPH_FIELD_WIDTH)
-        .with_height(FIELD_HEIGHT)
         .finish();
         body.add_child(glyph_field);
 
