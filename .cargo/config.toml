@@ -11,6 +11,22 @@ MACOSX_DEPLOYMENT_TARGET = "10.14"
 [build]
 rustflags = ["-C", "symbol-mangling-version=v0", "-C", "link-args=-Wl,-headerpad_max_install_names"]
 
+# ──────────────────────────────────────────────────────────────────────
+# Optional: faster link step on macOS using lld.
+#
+# Linking is the dominant cost in incremental rebuilds, especially of
+# the `warp` binary. Switching to lld typically halves link time. To
+# opt in:
+#
+#   1. brew install llvm
+#   2. Copy this block into your *user-global* config at
+#      `~/.cargo/config.toml` (NOT this file — keeping it out of git
+#      avoids forcing every contributor to install llvm).
+#
+# [target.'cfg(target_os = "macos")']
+# rustflags = ["-C", "link-arg=-fuse-ld=/opt/homebrew/opt/llvm/bin/ld64.lld"]
+# ──────────────────────────────────────────────────────────────────────
+
 [net]
 git-fetch-with-cli = true
 
