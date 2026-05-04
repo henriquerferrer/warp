@@ -112,35 +112,84 @@ impl DropTargetData for RailDropTargetData {
     }
 }
 
+/// Sentinel key used in [`RailViewState`]'s per-tile hover-state maps for
+/// the Inbox row. Pinned project tiles use their absolute filesystem path
+/// (always non-empty), so the empty string never collides.
+const INBOX_TILE_KEY: &str = "";
+
 /// Per-workspace transient state for the rail's drag-to-reorder behavior
-/// (Task D4). Owned by `Workspace` and read/updated by the rail renderer
-/// and its drag callbacks.
+/// and per-tile hover state (Task D4). Owned by `Workspace` and
+/// read/updated by the rail renderer and its drag/hover callbacks.
 ///
 /// Held in interior-mutability containers because:
 ///   * `Draggable` callbacks receive `&AppContext` (not `&mut Workspace`),
 ///     so the `on_drag` handler updates `hover_index` directly via a `Cell`
 ///     without needing a dedicated `WorkspaceAction`.
-///   * `DraggableState` must be stable across re-renders (it carries the
-///     in-flight drag's mouse position), so we cache one per project path
-///     in a `RefCell<HashMap>`. Stale entries are pruned at render time.
+///   * `DraggableState` and `MouseStateHandle` must both be stable across
+///     re-renders so the in-flight drag mouse position and the per-tile
+///     hover state survive each `notify()`. We cache one of each per
+///     project path in `RefCell<HashMap>`s. Stale entries are pruned at
+///     render time.
+///
+/// Hover-state persistence is load-bearing for the visible hover effect:
+/// `MouseStateHandle = Arc<Mutex<MouseState>>`, so a freshly defaulted
+/// handle starts un-hovered. Without caching across renders, every
+/// `ctx.notify()` (which `Hoverable` fires when the mouse enters/leaves)
+/// would re-create the handle and snap the state back, leaving hover
+/// effectively invisible.
 #[derive(Default)]
 pub struct RailViewState {
     drag_states: RefCell<HashMap<String, DraggableState>>,
+    tile_hover_states: RefCell<HashMap<String, MouseStateHandle>>,
+    tooltip_hover_states: RefCell<HashMap<String, MouseStateHandle>>,
+    plus_button_hover_state: MouseStateHandle,
     hover_index: Rc<Cell<Option<usize>>>,
 }
 
 impl RailViewState {
     /// Get-or-create the persistent `DraggableState` for the given project
-    /// path. Cleared lazily by `prune_drag_states`.
+    /// path. Cleared lazily by `prune_per_project_state`.
     fn drag_state_for(&self, path: &str) -> DraggableState {
         let mut map = self.drag_states.borrow_mut();
         map.entry(path.to_string()).or_default().clone()
     }
 
-    /// Drop cached drag states for projects no longer in `keep`.
-    fn prune_drag_states(&self, keep: &[String]) {
-        let mut map = self.drag_states.borrow_mut();
-        map.retain(|k, _| keep.iter().any(|p| p == k));
+    /// Get-or-create the persistent tile-hover `MouseStateHandle` keyed by
+    /// `key`. Use [`INBOX_TILE_KEY`] for the Inbox row; use a project's
+    /// `path` for pinned tiles. Cleared lazily for project keys by
+    /// `prune_per_project_state`; the Inbox entry persists for the
+    /// workspace's lifetime.
+    fn tile_hover_state(&self, key: &str) -> MouseStateHandle {
+        let mut map = self.tile_hover_states.borrow_mut();
+        map.entry(key.to_string()).or_default().clone()
+    }
+
+    /// Same shape as `tile_hover_state` but for the *separate* hover state
+    /// driving the per-tile tooltip overlay. Distinct so the tooltip's
+    /// hover-state delays don't leak into the tile's own hover styling.
+    fn tooltip_hover_state(&self, key: &str) -> MouseStateHandle {
+        let mut map = self.tooltip_hover_states.borrow_mut();
+        map.entry(key.to_string()).or_default().clone()
+    }
+
+    /// Persistent hover state for the trailing `+` button. There's only
+    /// one of these so it lives directly on the struct.
+    fn plus_button_hover_state(&self) -> MouseStateHandle {
+        self.plus_button_hover_state.clone()
+    }
+
+    /// Drop cached per-project state (drag, tile-hover, tooltip-hover) for
+    /// projects whose paths are no longer in `keep`. The Inbox tile's
+    /// hover entry is preserved.
+    fn prune_per_project_state(&self, keep: &[String]) {
+        let retain = |k: &String| keep.iter().any(|p| p == k);
+        self.drag_states.borrow_mut().retain(|k, _| retain(k));
+        self.tile_hover_states
+            .borrow_mut()
+            .retain(|k, _| k == INBOX_TILE_KEY || retain(k));
+        self.tooltip_hover_states
+            .borrow_mut()
+            .retain(|k, _| k == INBOX_TILE_KEY || retain(k));
     }
 
     fn hover_index(&self) -> Option<usize> {
@@ -170,10 +219,11 @@ pub fn render_rail(workspace: &Workspace, app: &AppContext) -> Box<dyn Element> 
     let active = workspace.active_project_path();
     let rail_state = workspace.rail_view_state();
 
-    // Drop the cached `DraggableState` for any project that has been
-    // unpinned since the last render so the map doesn't grow without bound.
+    // Drop cached per-project state (drag, tile-hover, tooltip-hover) for
+    // any project that has been unpinned since the last render so the
+    // maps don't grow without bound.
     let pinned_paths: Vec<String> = pinned.iter().map(|p| p.path.clone()).collect();
-    rail_state.prune_drag_states(&pinned_paths);
+    rail_state.prune_per_project_state(&pinned_paths);
 
     let hover_index = rail_state.hover_index();
     let any_dragging = rail_state.any_dragging();
@@ -229,7 +279,7 @@ pub fn render_rail(workspace: &Workspace, app: &AppContext) -> Box<dyn Element> 
         ));
     }
 
-    column = column.with_child(render_plus_button(appearance, theme));
+    column = column.with_child(render_plus_button(rail_state, appearance, theme));
 
     let rail_inner = Container::new(column.finish())
         .with_padding(
@@ -327,7 +377,13 @@ fn render_rail_item(
     // Hoverable owns the tile and the click handler. The accent bar is laid
     // out as a separate element next to the tile inside a Flex::row so its
     // 2px width does not shift the tile.
-    let mouse_state = MouseStateHandle::default();
+    //
+    // The mouse state MUST be the persistent one cached in `RailViewState`
+    // — `MouseStateHandle::default()` would create a fresh `Arc<Mutex<…>>`
+    // each render, snapping the hover state back to "not hovered" before
+    // the user could see any visual change.
+    let tile_key = project_path.as_deref().unwrap_or(INBOX_TILE_KEY);
+    let mouse_state = rail_state.tile_hover_state(tile_key);
     let glyph_for_closure = glyph.clone();
     let mut tile_builder = Hoverable::new(mouse_state, move |hover| {
         let tile_opacity = if is_dragging {
@@ -389,14 +445,14 @@ fn render_rail_item(
 
     let tile = tile_builder.finish();
 
-    // Attach a hover tooltip showing the project name and tab count. Uses a
-    // dedicated `MouseStateHandle` so it doesn't interfere with the tile's own
-    // hover-style state — the `ui_builder` helper wraps the tile in its own
-    // `Hoverable` and stacks the tooltip on top when hovered. Rendered as an
-    // overlay so it's not clipped by the rail's narrow width.
+    // Attach a hover tooltip showing the project name and tab count. Uses
+    // its own persistent `MouseStateHandle` (separate from the tile's, so
+    // the tooltip's hover-in delay can't bleed into the tile's hover
+    // styling). Same persistence reason as the tile mouse state — without
+    // caching, tooltip hover never engages.
     let tile = appearance.ui_builder().overlay_tool_tip_on_element(
         tooltip_label,
-        MouseStateHandle::default(),
+        rail_state.tooltip_hover_state(tile_key),
         tile,
         ParentAnchor::MiddleRight,
         ChildAnchor::MiddleLeft,
@@ -552,14 +608,19 @@ fn render_drop_target_gap(
 /// slightly-smaller dashed-style square that fills with a subtle overlay
 /// on hover so the affordance reads as interactive without competing with
 /// pinned tiles.
-fn render_plus_button(appearance: &Appearance, theme: &WarpTheme) -> Box<dyn Element> {
+fn render_plus_button(
+    rail_state: &RailViewState,
+    appearance: &Appearance,
+    theme: &WarpTheme,
+) -> Box<dyn Element> {
     let border_fill_resting = internal_colors::fg_overlay_3(theme);
     let border_fill_hover = internal_colors::fg_overlay_4(theme);
     let hover_bg = internal_colors::fg_overlay_2(theme);
     let main_text = theme.main_text_color(theme.background());
     let font_family = appearance.ui_font_family();
 
-    let mouse_state = MouseStateHandle::default();
+    // Persistent across renders — same reason as the tile hover handles.
+    let mouse_state = rail_state.plus_button_hover_state();
     let tile = Hoverable::new(mouse_state, move |hover| {
         let hovered = hover.is_hovered();
         let glyph_color = if hovered {
