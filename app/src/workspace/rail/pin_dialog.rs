@@ -476,7 +476,7 @@ impl PinProjectDialog {
                 .with_corner_radius(CornerRadius::with_all(SWATCH_RADIUS));
             if is_selected {
                 tile = tile.with_border(
-                    Border::all(SWATCH_BORDER_WIDTH).with_border_fill(accent_fill.clone()),
+                    Border::all(SWATCH_BORDER_WIDTH).with_border_fill(accent_fill),
                 );
             } else if hover.is_hovered() {
                 // Subtle hover ring at half the selected-border width so
@@ -484,7 +484,7 @@ impl PinProjectDialog {
                 // being mistaken for the active selection.
                 tile = tile.with_border(
                     Border::all(SWATCH_BORDER_WIDTH / 2.)
-                        .with_border_fill(accent_fill.clone()),
+                        .with_border_fill(accent_fill),
                 );
             }
             tile.finish()

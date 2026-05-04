@@ -576,13 +576,13 @@ fn render_plus_button(appearance: &Appearance, theme: &WarpTheme) -> Box<dyn Ele
             .finish();
         let mut tile = Container::new(inner)
             .with_border(Border::all(1.).with_border_fill(if hovered {
-                border_fill_hover.clone()
+                border_fill_hover
             } else {
-                border_fill_resting.clone()
+                border_fill_resting
             }))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(RAIL_ITEM_RADIUS)));
         if hovered {
-            tile = tile.with_background(hover_bg.clone());
+            tile = tile.with_background(hover_bg);
         }
         tile.finish()
     })
