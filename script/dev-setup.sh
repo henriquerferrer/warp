@@ -12,8 +12,8 @@
 #   - opt-in lld linker block in your *user-global* ~/.cargo/config.toml
 #     (kept out of the project's .cargo/config.toml so contributors who
 #     skip this script don't get build failures from a missing linker)
-#   - prints the RUSTC_WRAPPER=sccache export you should add to your
-#     shell rc (we don't write to your rc unprompted)
+#   - opt-in `[build] rustc-wrapper = "sccache"` in the same file
+#     (cargo respects this globally; no shell rc modification needed)
 #
 # After running, the recommended dev loop is:
 #
@@ -77,26 +77,45 @@ EOF
 fi
 
 # ─── sccache ─────────────────────────────────────────────────────────
+USER_CARGO_CONFIG="${HOME}/.cargo/config.toml"
 if command -v sccache >/dev/null 2>&1; then
-  ok "sccache already installed"
+  ok "sccache installed at $(command -v sccache)"
+  # Wire sccache into ~/.cargo/config.toml under [build] rustc-wrapper.
+  # Cargo reads this globally for every Rust build — no shell rc edit
+  # needed, no env var to remember to export.
+  if grep -q '^rustc-wrapper *= *"sccache"' "$USER_CARGO_CONFIG" 2>/dev/null \
+     || grep -q "^rustc-wrapper *= *['\"]$(command -v sccache)['\"]" "$USER_CARGO_CONFIG" 2>/dev/null; then
+    ok "sccache already wired in $USER_CARGO_CONFIG"
+  else
+    mkdir -p "$(dirname "$USER_CARGO_CONFIG")"
+    # If [build] already exists in the file, append rustc-wrapper to it; otherwise add a fresh block.
+    if grep -q '^\[build\]' "$USER_CARGO_CONFIG" 2>/dev/null; then
+      # Insert `rustc-wrapper = "sccache"` immediately after the [build] header.
+      tmp="$(mktemp)"
+      awk '
+        BEGIN { inserted = 0 }
+        /^\[build\]/ && !inserted { print; print "rustc-wrapper = \"sccache\""; inserted = 1; next }
+        { print }
+      ' "$USER_CARGO_CONFIG" > "$tmp"
+      mv "$tmp" "$USER_CARGO_CONFIG"
+      ok "added rustc-wrapper to existing [build] in $USER_CARGO_CONFIG"
+    else
+      cat >> "$USER_CARGO_CONFIG" <<'EOF'
+
+# Added by warp/script/dev-setup.sh — use sccache for cross-build caching
+[build]
+rustc-wrapper = "sccache"
+EOF
+      ok "wrote [build] rustc-wrapper block to $USER_CARGO_CONFIG"
+    fi
+  fi
 else
   if command -v brew >/dev/null 2>&1; then
     warn "sccache not found. Install with:  brew install sccache"
+    warn "(then re-run this script to wire it into ~/.cargo/config.toml)"
   else
     warn "Install sccache via your package manager (cargo install sccache also works)"
   fi
-fi
-
-if [[ "${RUSTC_WRAPPER:-}" == "sccache" ]]; then
-  ok "RUSTC_WRAPPER=sccache already exported"
-else
-  cat <<'EOF'
-
-  Add this to your ~/.zshrc (or ~/.bashrc) to enable sccache:
-
-      export RUSTC_WRAPPER=sccache
-
-EOF
 fi
 
 bold "done"
