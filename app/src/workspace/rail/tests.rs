@@ -238,3 +238,39 @@ fn longest_prefix_match_picks_correct_distinct_paths() {
         });
     });
 }
+
+/// Pinning the filesystem root ("/") matches every absolute cwd, but a
+/// more specific pinned project always wins because longest-prefix is the
+/// tie-break. Empty cwd matches nothing (Path::starts_with("/") is false
+/// for "").
+#[test]
+fn longest_prefix_match_with_root_pinned() {
+    App::test((), |mut app| async move {
+        let model = make_model_for_test(&mut app);
+        model.update(&mut app, |m, ctx| {
+            m.pin("/".into(), "everything".into(), "grey".into(), "·".into(), ctx);
+            m.pin("/repos".into(), "repos".into(), "blue".into(), "R".into(), ctx);
+
+            // /repos wins over /, since it's the longer prefix.
+            assert_eq!(
+                m.match_pinned_project_for_path("/repos/x/y.rs"),
+                Some("/repos".to_string())
+            );
+
+            // Outside /repos, only / matches.
+            assert_eq!(
+                m.match_pinned_project_for_path("/etc/hosts"),
+                Some("/".to_string())
+            );
+
+            // The root pin matches even bare "/".
+            assert_eq!(
+                m.match_pinned_project_for_path("/"),
+                Some("/".to_string())
+            );
+
+            // Empty cwd: doesn't start with anything (Path::starts_with).
+            assert_eq!(m.match_pinned_project_for_path(""), None);
+        });
+    });
+}

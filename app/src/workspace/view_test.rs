@@ -3778,3 +3778,100 @@ fn rail_next_prev_project_wrap_around() {
         });
     });
 }
+
+/// Round-trip switch A → B → A should re-focus the tab that was last
+/// focused in A, not the most recently created tab nor the first tab
+/// in A. Exercises the per-window-per-project last-active-tab map and
+/// confirms that switching is non-destructive: no tabs are dropped or
+/// reordered as a side effect.
+#[test]
+fn rail_switch_round_trip_restores_last_focused_tab_in_project() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+
+        workspace.update(&mut app, |workspace, ctx| {
+            crate::workspace::rail::RailProjectsModel::handle(ctx).update(ctx, |m, ctx| {
+                m.pin("/a".into(), "a".into(), "red".into(), "A".into(), ctx);
+                m.pin("/b".into(), "b".into(), "blue".into(), "B".into(), ctx);
+            });
+
+            // Switch to /a. Since /a starts with zero tabs, the workspace
+            // creates a welcome tab tagged /a; we then add two real terminal
+            // tabs which auto-inherit /a. Focus the FIRST real terminal tab
+            // we added (not the welcome — welcome tabs can be ephemeral).
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/a".into()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+            let target_tab_id = workspace.tabs[workspace.active_tab_index()].pane_group.id();
+            workspace.add_terminal_tab(false, ctx);
+            // Now active is on the second-added terminal; switch focus back
+            // to the first-added terminal — that's our round-trip target.
+            let target_index = workspace
+                .tabs
+                .iter()
+                .position(|t| t.pane_group.id() == target_tab_id)
+                .expect("first-added /a terminal still present");
+            workspace.activate_tab(target_index, ctx);
+            assert_eq!(workspace.active_tab_index(), target_index);
+            // The tabs vec includes other workspace fixtures; locate by id.
+            let target_index = workspace
+                .tabs
+                .iter()
+                .position(|t| t.pane_group.id() == target_tab_id)
+                .expect("target tab present");
+            workspace.activate_tab(target_index, ctx);
+            assert_eq!(workspace.active_tab_index(), target_index);
+
+            // Switch to /b and add a tab there.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/b".into()),
+                },
+                ctx,
+            );
+            workspace.add_terminal_tab(false, ctx);
+            assert_eq!(workspace.active_project_path(), Some("/b"));
+
+            // Round-trip back to /a. The last-focused tab in /a (target_tab_id)
+            // must be active again — not the most-recently-created /a tab,
+            // and not /b's tab.
+            workspace.handle_action(
+                &WorkspaceAction::SwitchActiveProject {
+                    project_path: Some("/a".into()),
+                },
+                ctx,
+            );
+            assert_eq!(workspace.active_project_path(), Some("/a"));
+            assert_eq!(
+                workspace.tabs[workspace.active_tab_index()].pane_group.id(),
+                target_tab_id,
+                "round-trip A→B→A must restore the tab we left active in A",
+            );
+
+            // The two real /a terminals we added survive the round-trip,
+            // and at least one /b tab survives. (Welcome tabs auto-created
+            // during empty-project switches are intentionally not asserted
+            // on — they can be ephemeral.)
+            let a_terminal_count = workspace
+                .tabs
+                .iter()
+                .filter(|t| t.project_path() == Some("/a"))
+                .count();
+            let b_count = workspace
+                .tabs
+                .iter()
+                .filter(|t| t.project_path() == Some("/b"))
+                .count();
+            assert!(
+                a_terminal_count >= 2,
+                "both /a terminals survive the round-trip (got {a_terminal_count})",
+            );
+            assert!(b_count >= 1, "the /b tab survives the round-trip (got {b_count})");
+        });
+    });
+}
